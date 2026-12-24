@@ -1,8 +1,20 @@
 'use client';
 
-import Link from 'next/link';
-import { useState, useEffect, useCallback, useRef } from 'react';
-import { defaultSystemPrompt } from './captioner/defaultPrompt';
+import { useRouter } from 'next/navigation';
+import { useState, useEffect, useCallback, useMemo, useSyncExternalStore } from 'react';
+import BatchPanel, { useBatch } from './BatchPanel';
+import { captionImage, findCaptionServer, imageUrl } from './captionClient';
+import HistoryDialog from './HistoryDialog';
+import { captionStatuses, hasJournal, session, setReviewed } from './editorStore';
+
+const toPosix = (p) => (p ? p.replace(/\\/g, '/') : '');
+
+const statusBadges = {
+  missing: { label: 'No caption', className: 'bg-gray-700 text-gray-300' },
+  captioned: { label: 'Not reviewed', className: 'bg-gray-700 text-gray-100' },
+  draft: { label: 'LLM draft', className: 'bg-amber-900/60 text-amber-200' },
+  reviewed: { label: 'Reviewed', className: 'bg-emerald-900/60 text-emerald-200' },
+};
 
 function DirectoryPicker({ isOpen, onClose, onSelect }) {
   const [currentPath, setCurrentPath] = useState('');
@@ -123,89 +135,45 @@ function DirectoryPicker({ isOpen, onClose, onSelect }) {
 }
 
 export default function Home() {
+  const router = useRouter();
   const SESSION_KEY = 'ice:lastSession';
-  const [directory, setDirectory] = useState('');
+  const [directory, setDirectory] = useState(''); // text in the path box; may not be loaded yet
+  const [loadedDirectory, setLoadedDirectory] = useState(''); // folder that `files` came from
   const [files, setFiles] = useState([]);
   const [currentIndex, setCurrentIndex] = useState(-1);
-  const [currentCaption, setCurrentCaption] = useState('');
+  const caption = useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
+  const statuses = useSyncExternalStore(
+    captionStatuses.subscribe,
+    captionStatuses.getSnapshot,
+    captionStatuses.getSnapshot
+  );
+  const [historyPath, setHistoryPath] = useState(null);
   const [jumpInput, setJumpInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [status, setStatus] = useState('');
   const [isPickerOpen, setIsPickerOpen] = useState(false);
-  const [llmStatus, setLlmStatus] = useState({ available: false, baseURL: '' });
-  const [autoCaptioning, setAutoCaptioning] = useState(false);
-  const [advancedConfig, setAdvancedConfig] = useState({
-    baseUrl: '',
-    apiKey: '',
-    modelName: '',
-    systemPrompt: defaultSystemPrompt,
-    maxTokens: 8192,
-    cleanThinking: false,
-  });
-  
-  // Track if caption has been modified to avoid unnecessary saves (optional, but good practice)
-  // For this requirement "Auto save when there is a change", we can just save on nav.
-  const captionRef = useRef(currentCaption);
-
-  const normalizePath = useCallback((p) => {
-    if (!p) return '';
-    return p.replace(/\\/g, '/');
-  }, []);
-
-  // Load advanced captioner configuration (for system prompt / overrides)
-  const refreshAdvancedConfig = useCallback(() => {
-    if (typeof window === 'undefined') return;
-    try {
-      const raw = window.localStorage.getItem('captionerAdvanced');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        setAdvancedConfig((prev) => ({
-          ...prev,
-          ...parsed,
-        }));
-        return parsed;
-      }
-    } catch (err) {
-      console.error('Failed to load advanced config', err);
-    }
-    return null;
-  }, []);
+  const [llmStatus, setLlmStatus] = useState({ available: false, external: false });
+  const [captioningPath, setCaptioningPath] = useState(null); // caption file being generated, if any
+  const autoCaptioning = captioningPath !== null;
+  const [batchOpen, setBatchOpen] = useState(false);
+  const batchStatus = useBatch().status;
+  const batchRunning = ['scanning', 'running', 'pausing'].includes(batchStatus);
 
   useEffect(() => {
-    refreshAdvancedConfig();
-  }, [refreshAdvancedConfig]);
-
-  useEffect(() => {
-    captionRef.current = currentCaption;
-  }, [currentCaption]);
-
-  useEffect(() => {
-    if (typeof window === 'undefined' || !directory || files.length === 0 || currentIndex < 0) return;
+    if (typeof window === 'undefined' || !loadedDirectory || files.length === 0 || currentIndex < 0) return;
     const payload = {
-      directory,
+      directory: loadedDirectory,
       index: Number.isInteger(currentIndex) ? currentIndex : -1,
     };
     window.localStorage.setItem(SESSION_KEY, JSON.stringify(payload));
-  }, [directory, currentIndex, files.length]);
+  }, [loadedDirectory, currentIndex, files.length]);
 
-  // Poll the local captioning sidecar (desktop only)
+  // Poll for a usable captioning server (local sidecar or external endpoint)
   useEffect(() => {
-    if (typeof window === 'undefined' || !window.electronAPI?.captioner) {
-      setLlmStatus({ available: false, baseURL: '' });
-      return;
-    }
-
     let active = true;
     const check = async () => {
-      try {
-        const res = await window.electronAPI.captioner.getStatus();
-        if (!active) return;
-        const available = !!res?.running && !!res?.baseURL;
-        setLlmStatus({ available, baseURL: available ? res.baseURL : '' });
-      } catch {
-        if (!active) return;
-        setLlmStatus({ available: false, baseURL: '' });
-      }
+      const server = await findCaptionServer().catch(() => ({ baseURL: '', external: false }));
+      if (active) setLlmStatus({ available: !!server.baseURL, external: server.external });
     };
 
     check();
@@ -216,9 +184,25 @@ export default function Home() {
     };
   }, []);
 
+  // Returns false if there are unsaved edits that could not be written; callers must then stay put.
+  const saveCurrent = useCallback(async () => {
+    if (session.isDirty()) setStatus('Saving...');
+    const result = await session.save();
+    if (!result.ok) {
+      setStatus(`Save failed, your edit is still here: ${result.error}`);
+      return false;
+    }
+    if (result.written) {
+      setStatus('Saved!');
+      setTimeout(() => setStatus((s) => (s === 'Saved!' ? '' : s)), 1000);
+    }
+    return true;
+  }, []);
+
   const loadFiles = useCallback(async (dir, options = {}) => {
     const { initialIndex = null } = options;
     if (!dir) return;
+    if (!(await saveCurrent())) return;
     setLoading(true);
     setStatus('Loading files...');
     try {
@@ -233,23 +217,33 @@ export default function Home() {
       if (data.error) {
         setStatus(`Error: ${data.error}`);
       } else {
+        // Again, for anything typed while the folder was being read.
+        if (!(await saveCurrent())) return;
+        captionStatuses.replace(
+          Object.fromEntries(
+            data.files.map((f) => [
+              `${toPosix(dir)}/${f.baseName}.txt`,
+              f.status || (f.text ? 'captioned' : 'missing'),
+            ])
+          )
+        );
         setFiles(data.files);
+        setLoadedDirectory(dir);
         const missingCaptions = data.files.filter((f) => !f.text).length;
         if (data.files.length > 0) {
           const targetIndex = Number.isInteger(initialIndex)
             ? Math.min(Math.max(initialIndex, 0), data.files.length - 1)
             : 0;
           setCurrentIndex(targetIndex);
-          setStatus(`Loaded ${data.files.length} pairs.`);
-          if (missingCaptions > 0 && typeof window !== 'undefined') {
-            window.alert(
-              `${missingCaptions} of ${data.files.length} images do not have text captions. You may want to start the image captioning service to caption these images.`
-            );
-          }
+          // Not an alert: that would block the page, and any batch running in it.
+          setStatus(
+            missingCaptions > 0
+              ? `Loaded ${data.files.length} images, ${missingCaptions} without captions.`
+              : `Loaded ${data.files.length} images.`
+          );
         } else {
           setStatus('No image files found.');
           setCurrentIndex(-1);
-          setCurrentCaption('');
         }
       }
     } catch (err) {
@@ -257,7 +251,7 @@ export default function Home() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [saveCurrent]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -275,30 +269,20 @@ export default function Home() {
     }
   }, [loadFiles]);
 
-  const loadCaption = useCallback(async (index) => {
-    if (index < 0 || index >= files.length) return;
-    const file = files[index];
-    const textPath = `${normalizePath(directory)}/${file.baseName}.txt`;
-    
-    try {
-      let data;
-      if (typeof window !== 'undefined' && window.electronAPI) {
-        data = await window.electronAPI.readCaption(textPath);
-      } else {
-        const res = await fetch(`/api/caption?path=${encodeURIComponent(textPath)}`);
-        data = await res.json();
-      }
-      setCurrentCaption(data.content || '');
-    } catch (err) {
-      console.error('Error loading caption:', err);
-    }
-  }, [files, directory]);
+  const currentFile = files[currentIndex];
+  const currentTextPath = currentFile ? `${toPosix(loadedDirectory)}/${currentFile.baseName}.txt` : null;
+  const currentImagePath = currentFile ? `${toPosix(loadedDirectory)}/${currentFile.image}` : null;
 
+  // `files` is a dependency so that reloading the same folder re-reads the caption from disk.
   useEffect(() => {
-    if (currentIndex >= 0) {
-      loadCaption(currentIndex);
+    if (!currentTextPath) {
+      session.close();
+      return;
     }
-  }, [currentIndex, loadCaption]);
+    session.open(currentTextPath).then((result) => {
+      if (result.restoredDraft) setStatus('Generated caption ready. Review and save.');
+    });
+  }, [currentTextPath, files]);
 
   useEffect(() => {
     if (currentIndex < 0 || files.length === 0) {
@@ -308,48 +292,43 @@ export default function Home() {
     setJumpInput(String(currentIndex + 1));
   }, [currentIndex, files.length]);
 
-  const saveCaption = async (index, caption) => {
-    if (index < 0 || !files[index]) return;
-    const file = files[index];
-    const textPath = `${normalizePath(directory)}/${file.baseName}.txt`;
+  const handleNavigation = useCallback(
+    async (direction) => {
+      if (!(await saveCurrent())) return;
+      const step = direction === 'next' ? 1 : -1;
+      setCurrentIndex((prev) => Math.min(Math.max(prev + step, 0), files.length - 1));
+    },
+    [files.length, saveCurrent]
+  );
 
-    setStatus('Saving...');
+  const toggleReviewed = async () => {
+    if (!(await saveCurrent())) return;
     try {
-      let data;
-      if (typeof window !== 'undefined' && window.electronAPI) {
-        data = await window.electronAPI.saveCaption({ path: textPath, content: caption });
-      } else {
-        const res = await fetch('/api/caption', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ path: textPath, content: caption }),
-        });
-        data = await res.json();
-      }
-      
-      if (data.success) {
-        setStatus('Saved!');
-        setTimeout(() => setStatus(''), 1000);
-      } else {
-        setStatus(`Save failed: ${data.error}`);
-      }
+      await setReviewed(currentTextPath, captionStatuses.getSnapshot()[currentTextPath] !== 'reviewed');
     } catch (err) {
-      setStatus('Save failed.');
+      setStatus(err.message);
     }
   };
 
-  const handleNavigation = async (direction) => {
-    // Auto-save current
-    if (currentIndex >= 0) {
-        await saveCaption(currentIndex, captionRef.current);
+  // Approves this caption and moves to the next one, wrapping around, that still needs review.
+  const reviewAndNext = useCallback(async () => {
+    if (!hasJournal() || !currentTextPath || !(await saveCurrent())) return;
+    try {
+      await setReviewed(currentTextPath, true);
+    } catch (err) {
+      setStatus(err.message);
+      return;
     }
-
-    if (direction === 'next' && currentIndex < files.length - 1) {
-      setCurrentIndex(prev => prev + 1);
-    } else if (direction === 'prev' && currentIndex > 0) {
-      setCurrentIndex(prev => prev - 1);
+    const latest = captionStatuses.getSnapshot();
+    for (let step = 1; step < files.length; step += 1) {
+      const index = (currentIndex + step) % files.length;
+      if (latest[`${toPosix(loadedDirectory)}/${files[index].baseName}.txt`] !== 'reviewed') {
+        setCurrentIndex(index);
+        return;
+      }
     }
-  };
+    setStatus('Every caption in this folder is reviewed.');
+  }, [currentIndex, currentTextPath, files, loadedDirectory, saveCurrent]);
 
   const handleJump = async () => {
     const target = parseInt(jumpInput, 10);
@@ -365,180 +344,54 @@ export default function Home() {
       return;
     }
 
-    if (currentIndex >= 0) {
-      await saveCaption(currentIndex, captionRef.current);
-    }
+    if (!(await saveCurrent())) return;
     setCurrentIndex(nextIndex);
   };
 
-  const fetchImageDataUrl = async (imgPath) => {
-    const url =
-      typeof window !== 'undefined' && window.electronAPI
-        ? `local-resource://file?path=${encodeURIComponent(imgPath)}`
-        : `/api/image?path=${encodeURIComponent(imgPath)}`;
-
-    const res = await fetch(url);
-    if (!res.ok) {
-      throw new Error('Failed to load image');
-    }
-    const blob = await res.blob();
-    const dataUrl = await new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result);
-      reader.onerror = reject;
-      reader.readAsDataURL(blob);
-    });
-
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.src = dataUrl;
-    await new Promise((resolve, reject) => {
-      img.onload = () => resolve();
-      img.onerror = reject;
-    });
-
-    const maxSize = 1024;
-    const scale = Math.min(maxSize / img.width, maxSize / img.height, 1);
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.round(img.width * scale);
-    canvas.height = Math.round(img.height * scale);
-    const ctx = canvas.getContext('2d');
-    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-    // Use JPEG to reduce payload size and improve backend compatibility
-    const jpegDataUrl = canvas.toDataURL('image/jpeg', 0.9);
-    const b64 = (jpegDataUrl.split(',')[1] || '').trim();
-    if (!b64) {
-      throw new Error('Failed to encode image');
-    }
-    return {
-      b64,
-      mime: 'image/jpeg',
-      dims: { width: canvas.width, height: canvas.height },
-      approxBytes: Math.round((b64.length * 3) / 4),
-    };
-  };
+  const batchItems = useMemo(
+    () =>
+      files.map((file) => ({
+        name: file.image,
+        imagePath: `${toPosix(loadedDirectory)}/${file.image}`,
+        textPath: `${toPosix(loadedDirectory)}/${file.baseName}.txt`,
+      })),
+    [files, loadedDirectory]
+  );
 
   const autoCaptionCurrentImage = async () => {
-    if (autoCaptioning) return;
-    if (!currentFile || !directory) {
-      setStatus('Load an image first.');
-      return;
-    }
-
-    // Re-read latest advanced settings in case user updated them in another page
-    const refreshed = refreshAdvancedConfig() || {};
-    const effectiveConfig = { ...advancedConfig, ...refreshed };
-
-    const effectiveBaseUrl = (effectiveConfig.baseUrl || '').trim() || llmStatus.baseURL;
-    if (!effectiveBaseUrl) {
-      setStatus('Start the captioning service first.');
-      return;
-    }
-
-    setAutoCaptioning(true);
+    if (autoCaptioning || !currentFile) return;
+    // Pin the target now: the user may move to another image before the response arrives.
+    const targetTextPath = currentTextPath;
+    const imageName = currentFile.image;
+    setCaptioningPath(targetTextPath);
     setStatus('Captioning current image...');
     try {
-      const imgPath = `${normalizePath(directory)}/${currentFile.image}`;
-      const { b64, mime, dims, approxBytes } = await fetchImageDataUrl(imgPath);
-
-      const headers = { 'Content-Type': 'application/json', Accept: 'application/json' };
-      if (effectiveConfig.apiKey) {
-        headers.Authorization = `Bearer ${effectiveConfig.apiKey}`;
-      }
-
-      const modelsRes = await fetch(`${effectiveBaseUrl}/models`, { headers });
-      if (!modelsRes.ok) {
-        const errText = await modelsRes.text();
-        const message = `Models request failed (${modelsRes.status}): ${errText || modelsRes.statusText}`;
-        console.error(message);
-        throw new Error(message);
-      }
-      const modelsJson = await modelsRes.json();
-      const modelId =
-        effectiveConfig.modelName ||
-        modelsJson?.data?.[0]?.id ||
-        modelsJson?.[0]?.id ||
-        modelsJson?.model ||
-        'default';
-
-      const body = {
-        model: modelId,
-        messages: [
-          { role: 'system', content: effectiveConfig.systemPrompt || defaultSystemPrompt },
-          {
-            role: 'user',
-            content: [
-              { type: 'text', text: 'Describe this image in detail.' },
-              { type: 'image_url', image_url: { url: `data:${mime};base64,${b64}` } },
-            ],
-          },
-        ],
-        max_tokens: Number(effectiveConfig.maxTokens) || 8192,
-      };
-
-      const completionRes = await fetch(`${effectiveBaseUrl}/chat/completions`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(body),
-      });
-
-      const raw = await completionRes.text();
-      let completionJson = null;
-      try {
-        completionJson = raw ? JSON.parse(raw) : null;
-      } catch {
-        completionJson = null;
-      }
-
-      if (!completionRes.ok || completionJson?.error) {
-        const msg =
-          completionJson?.error?.message ||
-          completionJson?.error ||
-          completionRes.statusText ||
-          'Unknown error';
-        const details = raw && raw !== msg ? ` (${raw.slice(0, 300)})` : '';
-        console.error('Caption request failed', {
-          status: completionRes.status,
-          statusText: completionRes.statusText,
-          message: msg,
-          raw,
-          body,
-          image: { dims, approxBytes },
-        });
-        setStatus(`Caption failed: ${msg}${details}`);
-      } else {
-        const stripThinking = (text, shouldStrip) => {
-          if (!shouldStrip || !text) return text || '';
-          const cleaned = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-          return cleaned || text;
-        };
-
-        const content =
-          completionJson?.choices?.[0]?.message?.content ||
-          completionJson?.choices?.[0]?.text ||
-          '';
-        if (content) {
-          const cleaned = stripThinking(content, !!effectiveConfig.cleanThinking);
-          setCurrentCaption(cleaned);
-          setStatus('Caption generated. Review and save.');
-        } else {
-          setStatus('Caption response was empty.');
-        }
-      }
+      const text = await captionImage(currentImagePath);
+      const outcome = session.applyGenerated(targetTextPath, text);
+      setStatus(
+        outcome === 'applied'
+          ? 'Caption generated. Review and save.'
+          : `Caption for ${imageName} is ready. Go back to it to review.`
+      );
     } catch (err) {
       setStatus(err?.message || 'Caption failed.');
     } finally {
-      setAutoCaptioning(false);
+      setCaptioningPath(null);
     }
   };
 
   // Keyboard shortcuts
   useEffect(() => {
     const handleKeyDown = (e) => {
+      if (document.querySelector('dialog[open]')) return;
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        reviewAndNext();
+      }
       // Ctrl+S or Cmd+S to save
       if ((e.ctrlKey || e.metaKey) && e.key === 's') {
         e.preventDefault();
-        saveCaption(currentIndex, captionRef.current);
+        saveCurrent();
       }
       
       // Navigation with Auto-save
@@ -555,9 +408,14 @@ export default function Home() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [currentIndex, files]); // Dependencies
+  }, [handleNavigation, reviewAndNext, saveCurrent]);
 
-  const currentFile = files[currentIndex];
+  const statusCounts = useMemo(() => {
+    const counts = { missing: 0, captioned: 0, draft: 0, reviewed: 0 };
+    batchItems.forEach((item) => (counts[statuses[item.textPath] || 'missing'] += 1));
+    return counts;
+  }, [batchItems, statuses]);
+  const badge = statusBadges[statuses[currentTextPath]] || statusBadges.missing;
 
   return (
     <main className="h-screen p-8 bg-gray-900 text-gray-100 flex flex-col gap-6 overflow-hidden">
@@ -600,6 +458,15 @@ export default function Home() {
           >
             {loading ? 'Loading...' : 'Load'}
           </button>
+          <button
+            type="button"
+            onClick={() => setBatchOpen(true)}
+            disabled={files.length === 0 || batchOpen || batchStatus !== 'idle'}
+            className="px-4 py-2 bg-gray-700 hover:bg-gray-600 rounded border border-gray-600 font-semibold whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
+            title="Caption every image in this folder"
+          >
+            Caption folder
+          </button>
         </div>
         <div className="flex-[1_1_50%] flex items-center justify-end gap-3">
           <div
@@ -610,7 +477,9 @@ export default function Home() {
             }`}
             title={
               llmStatus.available
-                ? 'Local captioning sidecar running'
+                ? llmStatus.external
+                  ? 'Using the external endpoint from Advanced settings'
+                  : 'Local captioning sidecar running'
                 : 'Start the captioning service to enable LLM captioning'
             }
           >
@@ -625,6 +494,11 @@ export default function Home() {
           </div>
           <a
             href="/captioner/"
+            onClick={async (e) => {
+              e.preventDefault();
+              // Client-side navigation keeps a running batch alive; a page load would end it.
+              if (await saveCurrent()) router.push('/captioner/');
+            }}
             className="w-full md:w-auto inline-flex items-center justify-center gap-2 px-5 py-3 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg font-semibold shadow-lg shadow-indigo-900/30 transition-colors"
           >
             Auto Captioning Service
@@ -647,17 +521,22 @@ export default function Home() {
         </div>
       )}
 
+      <BatchPanel
+        open={batchOpen && files.length > 0}
+        onClose={() => setBatchOpen(false)}
+        items={batchItems}
+        folder={toPosix(loadedDirectory)}
+        onMessage={setStatus}
+        serverAvailable={llmStatus.available}
+      />
+
       {currentFile && (
         <div className="flex-1 flex gap-6 min-h-0">
           {/* Image Viewer */}
           <div className="flex-1 min-h-0 bg-gray-800 rounded-lg flex items-center justify-center p-4 shadow-inner overflow-hidden relative">
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img
-              src={
-                typeof window !== 'undefined' && window.electronAPI
-                  ? `local-resource://file?path=${encodeURIComponent(`${normalizePath(directory)}/${currentFile.image}`)}`
-                  : `/api/image?path=${encodeURIComponent(`${normalizePath(directory)}/${currentFile.image}`)}`
-              }
+              src={imageUrl(currentImagePath)}
               alt={currentFile.baseName}
               className="max-w-full max-h-full h-full object-contain"
             />
@@ -668,11 +547,43 @@ export default function Home() {
 
           {/* Caption Editor */}
           <div className="flex-1 flex flex-col gap-4 min-h-0">
+            {hasJournal() && (
+              <div className="flex flex-wrap items-center gap-3 text-sm">
+                <span className={`px-2.5 py-1 rounded-full font-semibold ${badge.className}`}>{badge.label}</span>
+                <span className="text-gray-400">
+                  {statusCounts.reviewed} of {files.length} reviewed
+                  {statusCounts.draft > 0 && `, ${statusCounts.draft} LLM ${statusCounts.draft === 1 ? 'draft' : 'drafts'}`}
+                  {statusCounts.missing > 0 && `, ${statusCounts.missing} missing`}
+                </span>
+                <div className="ml-auto flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setHistoryPath(currentTextPath)}
+                    className="px-3 py-1.5 rounded-lg bg-gray-700 hover:bg-gray-600 border border-gray-600 font-semibold"
+                  >
+                    History
+                  </button>
+                  <button
+                    type="button"
+                    onClick={toggleReviewed}
+                    className="px-3 py-1.5 rounded-lg bg-gray-700 hover:bg-gray-600 border border-gray-600 font-semibold"
+                    title="Ctrl+Enter marks it reviewed and goes to the next one that is not"
+                  >
+                    {statuses[currentTextPath] === 'reviewed' ? 'Unmark reviewed' : 'Mark reviewed'}
+                  </button>
+                </div>
+              </div>
+            )}
             <textarea
               className="flex-1 w-full p-4 bg-gray-800 rounded-lg border border-gray-700 focus:outline-none focus:border-blue-500 resize-none font-mono text-lg leading-relaxed min-h-0"
-              value={currentCaption}
-              onChange={(e) => setCurrentCaption(e.target.value)}
-              placeholder="Enter caption here..."
+              value={caption?.text ?? ''}
+              onChange={(e) => session.edit(e.target.value)}
+              readOnly={caption?.state !== 'ready' || captioningPath === currentTextPath}
+              placeholder={
+                caption?.state === 'error'
+                  ? `Could not read this caption (${caption.error}). Editing is off so the file is not overwritten.`
+                  : 'Enter caption here...'
+              }
             />
             
             <div className="flex justify-between items-center bg-gray-800 p-3 rounded-xl border border-gray-700 shadow-sm mt-auto">
@@ -726,7 +637,7 @@ export default function Home() {
               <div className="flex items-center gap-2">
                 <button
                   onClick={autoCaptionCurrentImage}
-                  disabled={autoCaptioning || !llmStatus.available || !currentFile}
+                  disabled={autoCaptioning || batchRunning || !llmStatus.available || !currentFile}
                   className="flex items-center gap-2 px-4 py-2 bg-emerald-700 hover:bg-emerald-600 text-white rounded-lg font-semibold shadow-lg shadow-emerald-900/20 transition-all active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
                   title="Send this image to the captioning service"
                 >
@@ -751,7 +662,7 @@ export default function Home() {
 
                 {/* Save Button */}
                 <button
-                  onClick={() => saveCaption(currentIndex, currentCaption)}
+                  onClick={saveCurrent}
                   className="flex items-center gap-2 px-6 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg font-semibold shadow-lg shadow-blue-900/20 transition-all active:scale-95"
                   title="Save (Ctrl+S)"
                 >
@@ -766,6 +677,14 @@ export default function Home() {
         </div>
       )}
       
+      {historyPath && (
+        <HistoryDialog
+          path={historyPath}
+          onUse={(text) => session.applyVersion(historyPath, text)}
+          onClose={() => setHistoryPath(null)}
+        />
+      )}
+
       {!currentFile && files.length === 0 && !loading && (
         <div className="flex-1 flex items-center justify-center text-gray-500">
           Select a directory to get started.

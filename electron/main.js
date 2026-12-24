@@ -3,12 +3,16 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const { SidecarManager } = require('./sidecar');
+const { CaptionJournal } = require('./caption-journal');
 
 const isDev = process.env.NODE_ENV === 'development';
 
 // Ensure userData is stable across versions/releases so cached downloads persist.
 const stableUserData = path.join(app.getPath('appData'), 'Image Caption Editor');
 app.setPath('userData', stableUserData);
+
+// Kept out of the image folder so that training tools never pick these files up.
+const journal = new CaptionJournal(path.join(stableUserData, 'caption-history'));
 
 // Allow using custom protocols inside the renderer (images, app assets, etc.)
 protocol.registerSchemesAsPrivileged([
@@ -60,15 +64,20 @@ const listFiles = async (dirPath) => {
   const imageExtensions = ['.png', '.jpg', '.jpeg', '.gif', '.webp'];
 
   const imageFiles = files.filter((file) => imageExtensions.includes(path.extname(file).toLowerCase()));
+  const captionFiles = new Set(files.filter((file) => path.extname(file) === '.txt'));
+  const names = imageFiles.map((file) => `${path.basename(file, path.extname(file))}.txt`);
+  const statuses = await journal.statuses(target, [...new Set(names)].filter((name) => captionFiles.has(name)));
+
   return imageFiles.map((imageFile) => {
     const ext = path.extname(imageFile);
     const baseName = path.basename(imageFile, ext);
     const textFile = `${baseName}.txt`;
-    const hasTextFile = files.includes(textFile);
+    const hasTextFile = captionFiles.has(textFile);
 
     return {
       image: imageFile,
       text: hasTextFile ? textFile : null,
+      status: statuses[textFile] || 'missing',
       baseName,
     };
   });
@@ -76,15 +85,14 @@ const listFiles = async (dirPath) => {
 
 const readCaption = async (filePath) => {
   try {
-    await fs.promises.access(filePath);
-  } catch {
-    return '';
+    return await fs.promises.readFile(filePath, 'utf-8');
+  } catch (error) {
+    // Only a missing file means "no caption yet". Anything else (locked, no permission) must
+    // surface, or the editor would show an empty caption and could overwrite the real one.
+    if (error.code === 'ENOENT') return '';
+    throw error;
   }
-
-  return fs.promises.readFile(filePath, 'utf-8');
 };
-
-const saveCaption = (filePath, content) => fs.promises.writeFile(filePath, content, 'utf-8');
 
 const registerIpcHandlers = () => {
   ipcMain.handle('get-dirs', async (_event, dirPath) => {
@@ -119,16 +127,33 @@ const registerIpcHandlers = () => {
   });
 
   ipcMain.handle('save-caption', async (_event, payload) => {
-    const { path: filePath, content } = payload || {};
+    const { path: filePath, content, source, batch } = payload || {};
     if (!filePath) return { error: 'Path is required' };
     try {
-      await saveCaption(filePath, content ?? '');
-      return { success: true };
+      const status = await journal.write(filePath, content ?? '', { source, batch });
+      return { success: true, status };
     } catch (error) {
       console.error('save-caption failed', error);
-      return { error: 'Failed to write file' };
+      return { error: error.message || 'Failed to write file' };
     }
   });
+
+  const journalHandlers = {
+    'set-reviewed': async ({ path: filePath, reviewed }) => ({ status: await journal.setReviewed(filePath, reviewed) }),
+    'get-history': async (filePath) => ({ versions: await journal.history(filePath) }),
+    'last-batch': async (dirPath) => ({ batch: await journal.lastBatch(dirPath) }),
+    'undo-batch': async ({ folder, id }) => journal.undoBatch(folder, id),
+  };
+  for (const [channel, handler] of Object.entries(journalHandlers)) {
+    ipcMain.handle(channel, async (_event, payload) => {
+      try {
+        return await handler(payload);
+      } catch (error) {
+        console.error(`${channel} failed`, error);
+        return { error: error.message };
+      }
+    });
+  }
 
   ipcMain.handle('select-folder', async () => {
     const result = await dialog.showOpenDialog({
@@ -258,6 +283,18 @@ const createWindow = () => {
     },
   });
 
+  // Fires when the page's beforeunload handler reports unsaved edits or a running batch.
+  mainWindow.webContents.on('will-prevent-unload', (event) => {
+    const choice = dialog.showMessageBoxSync(mainWindow, {
+      type: 'warning',
+      buttons: ['Stay', 'Leave anyway'],
+      defaultId: 0,
+      cancelId: 0,
+      message: 'You have an unsaved caption or a folder still being captioned. Leave anyway?',
+    });
+    if (choice === 1) event.preventDefault(); // preventDefault here means "leave anyway"
+  });
+
   if (isDev) {
     mainWindow.loadURL('http://localhost:3000');
     mainWindow.webContents.openDevTools({ mode: 'detach' });
@@ -284,7 +321,8 @@ app.whenReady().then(() => {
   });
 });
 
-app.on('before-quit', () => {
+// will-quit, not before-quit: the user can still cancel quitting from the unsaved-changes prompt.
+app.on('will-quit', () => {
   if (sidecar) {
     sidecar.stop();
   }

@@ -13,6 +13,9 @@ A desktop application to view and edit image captions. This is a hobby project b
     -   **Previous**: `Ctrl+Left` or `Cmd+Left`
 -   **Standalone Desktop App**: Runs as a native desktop application without requiring terminal commands.
 -   **Optional Local Captioner (desktop only)**: Download-and-run a local llama.cpp sidecar, choose CPU/GPU backend, download models, send a test caption request (with image upload support), and caption the currently open image directly from the editor.
+-   **Folder Captioning**: Caption every image in a folder with pause, resume, stop and retry. By default it only fills in missing captions, so an interrupted job can simply be started again.
+-   **History and Undo (desktop)**: Every caption is backed up before it is replaced. Restore an earlier version, or undo a whole folder run. History is kept in the app's data folder (`caption-history`) and is tied to the image folder's path.
+-   **Review Status (desktop)**: LLM captions start as drafts. `Ctrl+Enter` / `Cmd+Enter` marks a caption reviewed and jumps to the next one that is not.
 -   **Session Restore**: Remembers your last folder and image index so you can resume where you left off.
 -   **Offline-Friendly (after setup)**: First run needs internet to download the llama.cpp backend and model assets; they are cached so later use works offline.
 
@@ -49,6 +52,14 @@ npm run electron:dev
 ```
 
 This will start both the Next.js development server and launch the Electron window.
+
+### Tests
+
+```bash
+npm test
+```
+
+The llama.cpp build is pinned with checksums in `electron/llama-release.js`; upgrade steps are in that file.
 
 ### Building Standalone Executable
 
@@ -121,11 +132,6 @@ Then open [http://localhost:3000](http://localhost:3000) in your browser.
 -   Download a model preset or provide your own model/mmproj URLs.
 -   Start the server and run a test caption (supports attaching an image; optional external base URL/API key/system prompt in Advanced settings).
 -   Logs and progress are shown to help debug backend/model downloads and server startup.
-
-Future plan: integrate the sidecar to iteratively caption images in the selected folder.
-
-## Roadmap
-- Whole-folder captioning job (bulk run through the local captioner sidecar).
 
 ## Project Structure
 -   `electron/` - Electron main process and IPC handlers
