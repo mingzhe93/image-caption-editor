@@ -1,5 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
-import { batch, hasJournal, undoBatch } from './editorStore';
+import { batch, hasJournal } from './editorStore';
+import UndoButton from './UndoButton';
 
 const formatDuration = (ms) => {
   const minutes = Math.round(ms / 60000);
@@ -15,39 +16,6 @@ const primaryClass =
 
 export const useBatch = () => useSyncExternalStore(batch.subscribe, batch.getSnapshot, batch.getSnapshot);
 
-const plural = (count) => `${count} caption${count === 1 ? '' : 's'}`;
-
-function UndoButton({ run, count, label, onDone }) {
-  const [busy, setBusy] = useState(false);
-
-  const undo = async () => {
-    if (!window.confirm(`Undo ${plural(count)} from this run? Captions changed since then are kept as they are.`)) return;
-    setBusy(true);
-    try {
-      const { restored, kept, failed } = await undoBatch(run);
-      onDone(
-        [
-          `Undid ${plural(restored)}.`,
-          kept.length && `Kept ${kept.length} changed since.`,
-          failed.length && `${failed.length} failed (${failed[0].error}).`,
-        ]
-          .filter(Boolean)
-          .join(' ')
-      );
-    } catch (err) {
-      onDone(`Undo failed: ${err.message}`);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <button type="button" className={buttonClass} onClick={undo} disabled={busy}>
-      {busy ? 'Undoing...' : label}
-    </button>
-  );
-}
-
 function BatchSetup({ items, folder, serverAvailable, onStart, onMessage }) {
   const [overwrite, setOverwrite] = useState(false);
   const [lastRun, setLastRun] = useState(null);
@@ -55,7 +23,7 @@ function BatchSetup({ items, folder, serverAvailable, onStart, onMessage }) {
   useEffect(() => {
     if (!hasJournal()) return undefined;
     let active = true;
-    window.electronAPI.getLastBatch(folder).then((result) => active && setLastRun(result.batch || null));
+    window.electronAPI.getLastBatch(folder).then((result) => active && setLastRun(result.batch?.source === 'generated' ? result.batch : null));
     return () => {
       active = false;
     };
@@ -92,6 +60,7 @@ function BatchSetup({ items, folder, serverAvailable, onStart, onMessage }) {
           <UndoButton
             run={{ id: lastRun.id, folder }}
             count={lastRun.count}
+            className={buttonClass}
             label={`Undo last run (${lastRun.count}, ${new Date(lastRun.at).toLocaleDateString()})`}
             onDone={(message) => {
               onMessage(message);
@@ -183,6 +152,7 @@ function BatchProgress({ job, onMessage }) {
           <UndoButton
             run={run}
             count={written}
+            className={buttonClass}
             label="Undo"
             onDone={(message) => {
               onMessage(message);

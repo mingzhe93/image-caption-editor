@@ -35,7 +35,7 @@ test('undo restores replaced captions and removes ones the batch created', async
   await journal.write(at('a.txt'), 'ai a', generated('b1'));
   await journal.write(at('b.txt'), 'ai b', generated('b1'));
   const restarted = reopen();
-  assert.deepEqual({ ...(await restarted.lastBatch(dir)), at: 0 }, { id: 'b1', at: 0, count: 2 });
+  assert.deepEqual({ ...(await restarted.lastBatch(dir)), at: 0 }, { id: 'b1', source: 'generated', at: 0, count: 2 });
   const result = await restarted.undoBatch(dir, 'b1');
   assert.deepEqual(disk(), { 'a.txt': 'mine' });
   assert.deepEqual(result.statuses, { 'a.txt': 'reviewed', 'b.txt': 'missing' });
@@ -110,4 +110,23 @@ test('a journal line cut short by a crash does not lose the rest', async (t) => 
   await restarted.lastBatch(dir);
   await restarted.write(at('a.txt'), 'three');
   assert.deepEqual((await reopen().history(at('a.txt'))).map((v) => v.text), ['two', 'one']);
+});
+
+test('bulk edits keep review status, skip changed files and can be undone', async (t) => {
+  const { journal, dir, at, disk } = setup(t, { 'a.txt': 'red a', 'b.txt': 'red b', 'c.txt': 'red c' });
+  await journal.setReviewed(at('a.txt'), true);
+  fs.writeFileSync(at('b.txt'), 'changed after the preview');
+  const edits = ['a', 'b', 'c'].map((n) => ({ name: `${n}.txt`, before: `red ${n}`, text: `blue ${n}` }));
+  const result = await journal.applyEdits(dir, 'e1', edits);
+  assert.deepEqual(result.statuses, { 'a.txt': 'reviewed', 'c.txt': 'captioned' });
+  assert.deepEqual(result.kept, ['b.txt']);
+  assert.deepEqual({ ...(await journal.lastBatch(dir)), at: 0 }, { id: 'e1', source: 'bulk', at: 0, count: 2 });
+  const undone = await journal.undoBatch(dir, 'e1');
+  assert.deepEqual(disk(), { 'a.txt': 'red a', 'b.txt': 'changed after the preview', 'c.txt': 'red c' });
+  assert.equal(undone.statuses['a.txt'], 'reviewed');
+});
+
+test('reading a folder of captions leaves out missing files', async (t) => {
+  const { journal, dir } = setup(t, { 'a.txt': 'one' });
+  assert.deepEqual(await journal.readAll(dir, ['a.txt', 'nope.txt']), { 'a.txt': 'one' });
 });

@@ -63,11 +63,12 @@ export const setReviewed = async (path, reviewed) => {
   captionStatuses.merge({ [path]: result.status });
 };
 
-export const undoBatch = async ({ id, folder }) => {
-  // Save first: an open edit then counts as changed since the batch, and is kept.
+// Runs a folder-wide change in the main process, then brings statuses and the open caption up to date.
+const changeFolder = async (folder, change) => {
+  // Save first: an open edit then counts as a change of its own, and is kept.
   const saved = await session.save();
   if (!saved.ok) throw new Error(saved.error);
-  const result = await window.electronAPI.undoBatch({ id, folder });
+  const result = await change();
   if (result.error) throw new Error(result.error);
   captionStatuses.merge(
     Object.fromEntries(Object.entries(result.statuses).map(([name, status]) => [`${folder}/${name}`, status]))
@@ -75,6 +76,20 @@ export const undoBatch = async ({ id, folder }) => {
   const open = session.getSnapshot();
   if (open && !session.isDirty()) await session.open(open.path);
   return result;
+};
+
+export const undoBatch = ({ id, folder }) =>
+  changeFolder(folder, () => window.electronAPI.undoBatch({ id, folder }));
+
+export const applyEdits = (folder, edits) =>
+  changeFolder(folder, () => window.electronAPI.applyEdits({ folder, id: crypto.randomUUID(), edits }));
+
+export const readFolderCaptions = async (folder, names) => {
+  const saved = await session.save();
+  if (!saved.ok) throw new Error(saved.error);
+  const result = await window.electronAPI.readCaptions({ folder, names });
+  if (result.error) throw new Error(result.error);
+  return result.captions;
 };
 
 // Last line of defence for closing or reloading; Electron shows its own dialog in main.js.

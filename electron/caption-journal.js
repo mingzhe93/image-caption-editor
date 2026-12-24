@@ -3,6 +3,9 @@ const path = require('path');
 const crypto = require('crypto');
 
 const hash = (text) => crypto.createHash('sha256').update(text).digest('hex').slice(0, 32);
+// Sources that change many captions under one batch id and can be undone together.
+const BATCH_SOURCES = ['generated', 'bulk'];
+
 const isBlank = (text) => !text || !text.trim();
 
 const readOrNull = async (file) => {
@@ -18,7 +21,7 @@ const readOrNull = async (file) => {
 // per-folder journal, from which history, batch undo and review status are all derived.
 //
 // Entry: { name, at, source, batch, before, after, statusBefore, status }
-//   source  'user' | 'generated' | 'undo' | 'review' | 'failed'
+//   source  'user' | 'generated' | 'bulk' | 'undo' | 'review' | 'failed'
 //           ('undone' entries have no name and only close a batch)
 //   before  previous text, null if the file did not exist, absent if the text did not change
 //   after   hash of the text the file holds afterwards; a mismatch means something else edited it
@@ -75,8 +78,8 @@ class CaptionJournal {
       return;
     }
     folder.latest.set(entry.name, { status: entry.status, after: entry.after });
-    if (entry.batch && entry.source === 'generated') {
-      const batch = folder.batches.get(entry.batch) || { id: entry.batch, names: new Set() };
+    if (entry.batch && BATCH_SOURCES.includes(entry.source)) {
+      const batch = folder.batches.get(entry.batch) || { id: entry.batch, source: entry.source, names: new Set() };
       batch.names.add(entry.name);
       batch.at = entry.at;
       folder.batches.set(entry.batch, batch);
@@ -94,6 +97,14 @@ class CaptionJournal {
     if (isBlank(text)) return 'missing';
     const record = folder.latest.get(name);
     return record?.after === hash(text) ? record.status : 'captioned';
+  }
+
+  statusAfter(folder, { name, text, source, before }) {
+    if (isBlank(text)) return 'missing';
+    if (source === 'generated') return 'draft';
+    // Fixing a typo neither approves a draft nor withdraws an approval.
+    const current = this.statusOf(folder, name, before);
+    return current === 'missing' ? 'captioned' : current;
   }
 
   // Journals first, then writes: if the backup cannot be stored, the caption is left alone.
@@ -121,16 +132,47 @@ class CaptionJournal {
       const name = path.basename(file);
       const folder = await this.load(dir);
       const before = await readOrNull(file);
-      const current = this.statusOf(folder, name, before);
-
-      let status = 'captioned';
-      if (isBlank(text)) status = 'missing';
-      else if (source === 'generated') status = 'draft';
-      // Fixing a typo neither approves a draft nor withdraws an approval.
-      else if (current === 'draft' || current === 'reviewed') status = current;
-
+      const status = this.statusAfter(folder, { name, text, source, before });
       await this.replace(folder, dir, { name, text, source, batch, before, status });
       return status;
+    });
+  }
+
+  // Text of the given caption files; ones that do not exist are left out.
+  async readAll(dir, names) {
+    const captions = {};
+    const chunk = 64;
+    for (let i = 0; i < names.length; i += chunk) {
+      const part = names.slice(i, i + chunk);
+      const texts = await Promise.all(part.map((name) => readOrNull(path.join(dir, name))));
+      part.forEach((name, n) => {
+        if (texts[n] !== null) captions[name] = texts[n];
+      });
+    }
+    return captions;
+  }
+
+  // Applies { name, before, text } edits as one batch, skipping files that no longer hold `before`.
+  applyEdits(dir, id, edits) {
+    return this.exclusive(async () => {
+      const folder = await this.load(dir);
+      const statuses = {};
+      const kept = [];
+      const failed = [];
+      for (const { name, before, text } of edits) {
+        try {
+          if ((await readOrNull(path.join(dir, name))) !== before) {
+            kept.push(name);
+            continue;
+          }
+          const status = this.statusAfter(folder, { name, text, source: 'bulk', before });
+          await this.replace(folder, dir, { name, text, source: 'bulk', batch: id, before, status });
+          statuses[name] = status;
+        } catch (error) {
+          failed.push({ name, error: error.message });
+        }
+      }
+      return { statuses, changed: Object.keys(statuses).length, kept, failed };
     });
   }
 
@@ -193,7 +235,7 @@ class CaptionJournal {
     return this.exclusive(async () => {
       const { batches } = await this.load(dir);
       const last = [...batches.values()].sort((a, b) => a.at.localeCompare(b.at)).at(-1);
-      return last ? { id: last.id, at: last.at, count: last.names.size } : null;
+      return last ? { id: last.id, source: last.source, at: last.at, count: last.names.size } : null;
     });
   }
 
@@ -202,7 +244,7 @@ class CaptionJournal {
     return this.exclusive(async () => {
       const folder = await this.load(dir);
       const { entries } = await this.readEntries(folder.file);
-      const written = entries.filter((entry) => entry.batch === id && entry.source === 'generated');
+      const written = entries.filter((entry) => entry.batch === id && BATCH_SOURCES.includes(entry.source));
       const statuses = {};
       const kept = [];
       const failed = [];

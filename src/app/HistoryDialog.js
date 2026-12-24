@@ -3,7 +3,8 @@ import { useEffect, useRef, useState } from 'react';
 const replacedBy = {
   user: 'Before your edit',
   generated: 'Before an LLM caption',
-  undo: 'Before a batch undo',
+  bulk: 'Before a folder-wide edit',
+  undo: 'Before an undo',
 };
 
 // Mount it to open it. onUse receives the chosen text; nothing is saved here.

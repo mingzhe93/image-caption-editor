@@ -142,6 +142,8 @@ const registerIpcHandlers = () => {
     'set-reviewed': async ({ path: filePath, reviewed }) => ({ status: await journal.setReviewed(filePath, reviewed) }),
     'get-history': async (filePath) => ({ versions: await journal.history(filePath) }),
     'last-batch': async (dirPath) => ({ batch: await journal.lastBatch(dirPath) }),
+    'read-captions': async ({ folder, names }) => ({ captions: await journal.readAll(folder, names) }),
+    'apply-edits': async ({ folder, id, edits }) => journal.applyEdits(folder, id, edits),
     'undo-batch': async ({ folder, id }) => journal.undoBatch(folder, id),
   };
   for (const [channel, handler] of Object.entries(journalHandlers)) {

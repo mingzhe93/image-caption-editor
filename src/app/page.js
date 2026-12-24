@@ -4,6 +4,7 @@ import { useRouter } from 'next/navigation';
 import { useState, useEffect, useCallback, useMemo, useSyncExternalStore } from 'react';
 import BatchPanel, { useBatch } from './BatchPanel';
 import { captionImage, findCaptionServer, imageUrl } from './captionClient';
+import BulkEditDialog from './BulkEditDialog';
 import HistoryDialog from './HistoryDialog';
 import { captionStatuses, hasJournal, session, setReviewed } from './editorStore';
 
@@ -14,6 +15,16 @@ const statusBadges = {
   captioned: { label: 'Not reviewed', className: 'bg-gray-700 text-gray-100' },
   draft: { label: 'LLM draft', className: 'bg-amber-900/60 text-amber-200' },
   reviewed: { label: 'Reviewed', className: 'bg-emerald-900/60 text-emerald-200' },
+};
+
+// Filters steer Next and Previous rather than hiding images, so numbering stays put and the
+// current image does not vanish when its status changes.
+const filters = {
+  all: { label: 'All images', matches: () => true },
+  missing: { label: 'No caption', matches: (status) => status === 'missing' },
+  draft: { label: 'LLM drafts', matches: (status) => status === 'draft' },
+  unreviewed: { label: 'To review', matches: (status) => status === 'draft' || status === 'captioned' },
+  reviewed: { label: 'Reviewed', matches: (status) => status === 'reviewed' },
 };
 
 function DirectoryPicker({ isOpen, onClose, onSelect }) {
@@ -147,6 +158,8 @@ export default function Home() {
     captionStatuses.getSnapshot,
     captionStatuses.getSnapshot
   );
+  const [filter, setFilter] = useState('all');
+  const [bulkOpen, setBulkOpen] = useState(false);
   const [historyPath, setHistoryPath] = useState(null);
   const [jumpInput, setJumpInput] = useState('');
   const [loading, setLoading] = useState(false);
@@ -292,14 +305,42 @@ export default function Home() {
     setJumpInput(String(currentIndex + 1));
   }, [currentIndex, files.length]);
 
+  // Index of the nearest image matching a filter, walking from `start` in steps of `step`, or -1.
+  const findMatch = useCallback(
+    (name, start, step) => {
+      const latest = captionStatuses.getSnapshot();
+      for (let i = start; i >= 0 && i < files.length; i += step) {
+        if (filters[name].matches(latest[`${toPosix(loadedDirectory)}/${files[i].baseName}.txt`])) return i;
+      }
+      return -1;
+    },
+    [files, loadedDirectory]
+  );
+
   const handleNavigation = useCallback(
     async (direction) => {
       if (!(await saveCurrent())) return;
       const step = direction === 'next' ? 1 : -1;
-      setCurrentIndex((prev) => Math.min(Math.max(prev + step, 0), files.length - 1));
+      if (filter === 'all') {
+        setCurrentIndex((prev) => Math.min(Math.max(prev + step, 0), files.length - 1));
+        return;
+      }
+      const index = findMatch(filter, currentIndex + step, step);
+      if (index >= 0) setCurrentIndex(index);
+      else setStatus(`No ${direction === 'next' ? 'later' : 'earlier'} image matches "${filters[filter].label}".`);
     },
-    [files.length, saveCurrent]
+    [currentIndex, files.length, filter, findMatch, saveCurrent]
   );
+
+  // Stays put if the current image matches, otherwise goes to the next match, then the first.
+  const changeFilter = async (name) => {
+    if (!(await saveCurrent())) return;
+    setFilter(name);
+    const later = findMatch(name, currentIndex, 1);
+    const index = later >= 0 ? later : findMatch(name, 0, 1);
+    if (index >= 0) setCurrentIndex(index);
+    else setStatus(`No image matches "${filters[name].label}".`);
+  };
 
   const toggleReviewed = async () => {
     if (!(await saveCurrent())) return;
@@ -415,12 +456,15 @@ export default function Home() {
     batchItems.forEach((item) => (counts[statuses[item.textPath] || 'missing'] += 1));
     return counts;
   }, [batchItems, statuses]);
+  const captionNames = useMemo(() => [...new Set(files.map((file) => `${file.baseName}.txt`))], [files]);
+  const countMatching = (name) =>
+    Object.entries(statusCounts).reduce((sum, [status, n]) => sum + (filters[name].matches(status) ? n : 0), 0);
   const badge = statusBadges[statuses[currentTextPath]] || statusBadges.missing;
 
   return (
     <main className="h-screen p-8 bg-gray-900 text-gray-100 flex flex-col gap-6 overflow-hidden">
       <header className="flex gap-4 items-center bg-gray-800 p-4 rounded-lg shadow-md">
-        <div className="flex items-center gap-3 flex-[1_1_50%]">
+        <div className="flex items-center gap-3 flex-1 min-w-0">
           <button
             onClick={() => setIsPickerOpen(true)}
             className="px-4 py-2 bg-gray-700 hover:bg-gray-600 rounded border border-gray-600"
@@ -446,7 +490,7 @@ export default function Home() {
           <input
             type="text"
             placeholder="Enter absolute directory path..."
-            className="flex-1 p-2 rounded bg-gray-700 border border-gray-600 focus:outline-none focus:border-blue-500"
+            className="flex-1 min-w-0 p-2 rounded bg-gray-700 border border-gray-600 focus:outline-none focus:border-blue-500"
             value={directory}
             onChange={(e) => setDirectory(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && loadFiles(directory)}
@@ -467,8 +511,19 @@ export default function Home() {
           >
             Caption folder
           </button>
+          {hasJournal() && (
+            <button
+              type="button"
+              onClick={() => setBulkOpen(true)}
+              disabled={files.length === 0 || batchRunning}
+              className="px-4 py-2 bg-gray-700 hover:bg-gray-600 rounded border border-gray-600 font-semibold whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
+              title="Find and replace, or add a trigger word, in every caption"
+            >
+              Edit captions
+            </button>
+          )}
         </div>
-        <div className="flex-[1_1_50%] flex items-center justify-end gap-3">
+        <div className="flex-none flex items-center justify-end gap-3">
           <div
             className={`flex items-center gap-2 px-3 py-2 rounded-lg border text-sm font-semibold ${
               llmStatus.available
@@ -550,11 +605,21 @@ export default function Home() {
             {hasJournal() && (
               <div className="flex flex-wrap items-center gap-3 text-sm">
                 <span className={`px-2.5 py-1 rounded-full font-semibold ${badge.className}`}>{badge.label}</span>
-                <span className="text-gray-400">
-                  {statusCounts.reviewed} of {files.length} reviewed
-                  {statusCounts.draft > 0 && `, ${statusCounts.draft} LLM ${statusCounts.draft === 1 ? 'draft' : 'drafts'}`}
-                  {statusCounts.missing > 0 && `, ${statusCounts.missing} missing`}
-                </span>
+                <label className="flex items-center gap-2 text-gray-400">
+                  Show
+                  <select
+                    value={filter}
+                    onChange={(e) => changeFilter(e.target.value)}
+                    className="px-2 py-1.5 rounded-lg bg-gray-700 border border-gray-600 text-gray-100"
+                    title="Next and Previous go only to these images"
+                  >
+                    {Object.entries(filters).map(([name, { label }]) => (
+                      <option key={name} value={name}>
+                        {label} ({countMatching(name)})
+                      </option>
+                    ))}
+                  </select>
+                </label>
                 <div className="ml-auto flex items-center gap-2">
                   <button
                     type="button"
@@ -677,6 +742,15 @@ export default function Home() {
         </div>
       )}
       
+      {bulkOpen && (
+        <BulkEditDialog
+          folder={toPosix(loadedDirectory)}
+          names={captionNames}
+          onMessage={setStatus}
+          onClose={() => setBulkOpen(false)}
+        />
+      )}
+
       {historyPath && (
         <HistoryDialog
           path={historyPath}

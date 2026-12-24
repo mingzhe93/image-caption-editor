@@ -8,6 +8,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   setReviewed: (payload) => ipcRenderer.invoke('set-reviewed', payload),
   getHistory: (path) => ipcRenderer.invoke('get-history', path),
   getLastBatch: (folder) => ipcRenderer.invoke('last-batch', folder),
+  readCaptions: (payload) => ipcRenderer.invoke('read-captions', payload),
+  applyEdits: (payload) => ipcRenderer.invoke('apply-edits', payload),
   undoBatch: (payload) => ipcRenderer.invoke('undo-batch', payload),
   selectFolder: () => ipcRenderer.invoke('select-folder'),
   captioner: {
