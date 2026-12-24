@@ -288,7 +288,7 @@ export default function CaptionerPage() {
   const stop = guard(() => window.electronAPI.captioner.stop());
 
   const runTest = async () => {
-    if (!status?.baseURL) {
+    if (!status?.baseURL && !(advancedConfig.baseUrl || '').trim()) {
       setTestResult('Start the server first.');
       return;
     }
@@ -457,7 +457,7 @@ export default function CaptionerPage() {
                       <div>macOS: Metal on arm64, else CPU.</div>
                       <div>Other platforms: CPU.</div>
                       <div className="text-gray-400 text-[11px]">
-                        Windows CUDA needs both llama-*-bin-win-cuda-*.zip and cudart-llama-*-bin-win-cuda-*.zip.
+                        Uses a pinned, checksum-verified llama.cpp build. The CUDA version is chosen from your driver and GPU.
                       </div>
                     </div>
                   </div>
@@ -652,7 +652,7 @@ export default function CaptionerPage() {
               <button
                 type="button"
                 onClick={runTest}
-                disabled={testing || !status?.running}
+                disabled={testing || !(status?.running || (advancedConfig.baseUrl || '').trim())}
                 className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 font-semibold shadow-lg shadow-blue-900/30 disabled:opacity-60"
               >
                 {testing ? 'Testing...' : 'Send test request'}

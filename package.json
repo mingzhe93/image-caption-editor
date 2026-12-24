@@ -10,12 +10,12 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
+    "test": "node --test \"test/*.test.mjs\"",
     "electron:dev": "concurrently \"npm run dev\" \"wait-on http://localhost:3000 && cross-env NODE_ENV=development electron .\"",
     "dist": "node scripts/build-electron.js",
     "dist:win": "node scripts/build-electron.js --win"
   },
   "dependencies": {
-    "extract-zip": "^2.0.1",
     "next": "16.0.7",
     "react": "19.2.0",
     "react-dom": "19.2.0"
@@ -24,9 +24,9 @@
     "@tailwindcss/postcss": "^4",
     "babel-plugin-react-compiler": "1.0.0",
     "concurrently": "^9.2.1",
+    "cross-env": "^7.0.3",
     "electron": "^39.2.5",
     "electron-builder": "^26.0.12",
-    "cross-env": "^7.0.3",
     "eslint": "^9",
     "eslint-config-next": "16.0.7",
     "tailwindcss": "^4",

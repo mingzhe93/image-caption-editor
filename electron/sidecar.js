@@ -1,14 +1,12 @@
 const fs = require('fs');
 const path = require('path');
 const net = require('net');
-const https = require('https');
 const { spawn, execFile } = require('child_process');
-const extractZip = require('extract-zip');
+const { downloadFile } = require('./download');
+const { RELEASE, assetsFor } = require('./llama-release');
 
 const SERVER_BIN = process.platform === 'win32' ? 'llama-server.exe' : 'llama-server';
 const CLI_BIN = process.platform === 'win32' ? 'llama-cli.exe' : 'llama-cli';
-
-const USER_AGENT = 'image-caption-editor';
 
 const waitForClose = (child) =>
   new Promise((resolve) => {
@@ -20,10 +18,15 @@ const waitForClose = (child) =>
     child.on('exit', () => resolve());
   });
 
+// Loading a large model from a slow disk can take minutes.
+const READY_TIMEOUT_MS = 10 * 60 * 1000;
+
 class SidecarManager {
   constructor(app) {
     this.app = app;
     this.child = null;
+    this.downloads = new Map(); // destination path -> download in progress
+    this.installs = new Map(); // install folder -> install in progress
     this.state = {
       running: false,
       backend: 'cpu',
@@ -183,7 +186,8 @@ class SidecarManager {
       let ensured;
       if (options.useExisting) {
         if (!this.state.binDir || this.state.backend !== backend) {
-          lastError = `Backend ${backend} not installed yet`;
+          // Keep an earlier, more useful error (e.g. why CUDA failed verification).
+          lastError = lastError || `Backend ${backend} not installed yet`;
           continue;
         }
         ensured = {
@@ -232,6 +236,7 @@ class SidecarManager {
         source: ensured.source,
         tag: ensured.tag,
         progress: null,
+        logs: this.state.logs,
       };
       return this.state;
     }
@@ -311,223 +316,117 @@ class SidecarManager {
   }
 
   async ensureAcceleration(backend) {
-    // Try cached backends first
-    const candidates = this.getCachedBackends(backend);
-    for (const candidate of candidates) {
-      const serverPath = await this.findBinary(candidate, SERVER_BIN);
-      if (serverPath) {
-        const cliPath = await this.findBinary(candidate, CLI_BIN);
-        return {
-          ok: true,
-          backend,
-          binDir: path.dirname(serverPath),
-          serverPath,
-          cliPath,
-          source: 'download',
-          tag: path.basename(path.dirname(candidate)),
-          message: `Using cached ${backend} backend`,
-        };
-      }
-    }
+    const pinnedDir = path.join(this.cacheRoot, RELEASE.tag, backend);
+    const pinned = await this.describeInstall(backend, pinnedDir);
+    if (pinned) return pinned;
 
-    const release = await this.fetchReleaseMeta();
-    if (!release.ok) {
-      return { ok: false, error: release.error };
+    try {
+      // Share an install already in progress; two would delete each other's staging folder.
+      if (!this.installs.has(pinnedDir)) {
+        const task = this.installPinned(backend, pinnedDir).finally(() => this.installs.delete(pinnedDir));
+        this.installs.set(pinnedDir, task);
+      }
+      return await this.installs.get(pinnedDir);
+    } catch (err) {
+      // Offline or GitHub unreachable: an older cached build is better than nothing.
+      for (const dir of this.getCachedBackends(backend)) {
+        const older = await this.describeInstall(backend, dir);
+        if (older) return { ...older, message: `${older.message}; update to ${RELEASE.tag} failed: ${err.message}` };
+      }
+      return { ok: false, error: `${backend}: ${err.message}` };
+    } finally {
+      this.setProgress(null);
     }
-    return this.downloadBackendAssets(backend, release.data);
   }
 
-  async fetchReleaseMeta() {
-    const url = 'https://api.github.com/repos/ggml-org/llama.cpp/releases/latest';
-    return new Promise((resolve) => {
-      const req = https.get(
-        url,
-        {
-          headers: {
-            'User-Agent': USER_AGENT,
-            Accept: 'application/vnd.github+json',
-          },
-        },
-        (res) => {
-          if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-            https
-              .get(res.headers.location, { headers: { 'User-Agent': USER_AGENT } }, (redirectRes) => {
-                this.consumeReleaseResponse(redirectRes, resolve);
-              })
-              .on('error', (err) => resolve({ ok: false, error: err.message }));
-            return;
-          }
-          this.consumeReleaseResponse(res, resolve);
-        }
-      );
-
-      req.on('error', (err) => resolve({ ok: false, error: err.message }));
-    });
-  }
-
-  consumeReleaseResponse(res, resolve) {
-    let body = '';
-    res.on('data', (chunk) => {
-      body += chunk.toString();
-    });
-    res.on('end', () => {
-      if (res.statusCode !== 200) {
-        resolve({ ok: false, error: `Release metadata failed (${res.statusCode})` });
-        return;
-      }
-      try {
-        const data = JSON.parse(body);
-        resolve({ ok: true, data });
-      } catch (err) {
-        resolve({ ok: false, error: 'Invalid release metadata' });
-      }
-    });
-  }
-
-  assetMatchersForBackend(backend) {
-    const platform = process.platform;
-    if (backend === 'cpu') {
-      if (platform === 'win32') {
-        return [
-          /llama-.*-bin-win-cpu-.*x64\.zip$/i,
-          /llama-.*-bin-win-.*x64\.zip$/i, // fallback naming (avx/avx2)
-        ];
-      }
-      if (platform === 'darwin') {
-        return [/llama-.*-bin-macos-.*\.zip$/i];
-      }
-      return [
-        /llama-.*-bin-linux-.*x64\.zip$/i,
-        /llama-.*-bin-linux-.*\.zip$/i,
-      ];
-    }
-    if (backend === 'cuda' && platform === 'win32') {
-      return [
-        /llama-.*-bin-win-cuda-.*x64\.zip$/i,
-        /cudart-llama-.*-bin-win-cuda-.*x64\.zip$/i,
-      ];
-    }
-    if (backend === 'vulkan' && platform === 'win32') {
-      return [/llama-.*-bin-win-vulkan-.*x64\.zip$/i];
-    }
-    if (backend === 'metal' && platform === 'darwin') {
-      return [/llama-.*-bin-macos-.*\.zip$/i];
-    }
-    return [];
-  }
-
-  async downloadBackendAssets(backend, release) {
-    const assets = Array.isArray(release?.assets) ? release.assets : [];
-    const patterns = this.assetMatchersForBackend(backend);
-    if (!patterns.length) {
-      return { ok: false, error: `No asset matcher for backend ${backend}` };
-    }
-
-    const selected = patterns
-      .map((regex) => assets.find((asset) => regex.test(asset.name)))
-      .filter(Boolean);
-
-    if (selected.length !== patterns.length) {
-      return { ok: false, error: `Required assets for ${backend} not found in latest release` };
-    }
-
-    const tag = release?.tag_name || 'latest';
-    const destDir = path.join(this.cacheRoot, tag, backend);
-    fs.mkdirSync(destDir, { recursive: true });
-
-    const existingServer = await this.findBinary(destDir, SERVER_BIN);
-    if (existingServer) {
-      const cliPath = await this.findBinary(destDir, CLI_BIN);
-      return {
-        ok: true,
-        backend,
-        binDir: path.dirname(existingServer),
-        serverPath: existingServer,
-        cliPath,
-        source: 'download',
-        tag,
-        message: `Using cached ${backend} backend (${tag})`,
-      };
-    }
-
-    for (const asset of selected) {
-      const zipPath = path.join(destDir, asset.name);
-      this.setProgress({ label: `Downloading ${asset.name}`, loaded: 0, total: 0 });
-      await this.downloadFile(asset.browser_download_url, zipPath, `Downloading ${asset.name}`);
-      this.setProgress({ label: `Extracting ${asset.name}`, loaded: 0, total: 0 });
-      await this.extractZip(zipPath, destDir);
-    }
-
-    this.setProgress(null);
-
-    const serverPath = await this.findBinary(destDir, SERVER_BIN);
-    const cliPath = await this.findBinary(destDir, CLI_BIN);
-    if (!serverPath) {
-      const entries = fs.readdirSync(destDir, { withFileTypes: true }).map((e) => e.name).join(', ');
-      return { ok: false, error: `Downloaded assets for ${backend} but could not find ${SERVER_BIN}. Entries: ${entries}` };
-    }
-    const assetList = selected.map((a) => a.name).join(', ');
-
+  async describeInstall(backend, dir) {
+    const serverPath = await this.findBinary(dir, SERVER_BIN);
+    if (!serverPath) return null;
+    const tag = path.basename(path.dirname(dir));
     return {
       ok: true,
       backend,
       binDir: path.dirname(serverPath),
       serverPath,
-      cliPath,
+      cliPath: await this.findBinary(dir, CLI_BIN),
       source: 'download',
       tag,
-      message: `Downloaded ${backend} assets (${assetList}) to ${destDir}`,
+      message: `Using ${backend} backend (${tag})`,
     };
   }
 
-  downloadFile(url, destPath, label) {
-    return new Promise((resolve, reject) => {
-      const file = fs.createWriteStream(destPath);
-      const updateProgress = (loaded, total) => {
-        this.setProgress({ label, loaded, total });
-      };
-
-      const handleResponse = (response) => {
-        if (response.statusCode >= 300 && response.statusCode < 400 && response.headers.location) {
-          this.downloadFile(response.headers.location, destPath, label).then(resolve).catch(reject);
-          return;
-        }
-        if (response.statusCode !== 200) {
-          reject(new Error(`Download failed with status ${response.statusCode}`));
-          return;
-        }
-        const total = parseInt(response.headers['content-length'] || '0', 10) || 0;
-        let loaded = 0;
-        response.on('data', (chunk) => {
-          loaded += chunk.length;
-          if (total) updateProgress(loaded, total);
-        });
-        response.pipe(file);
-        file.on('finish', () => {
-          file.close(() => {
-            updateProgress(total || loaded, total || loaded);
-            resolve();
-          });
-        });
-      };
-
-      https
-        .get(url, { headers: { 'User-Agent': USER_AGENT } }, handleResponse)
-        .on('error', (err) => {
-          fs.rmSync(destPath, { force: true });
-          reject(err);
-        });
+  // Unpacks into a staging folder and renames it at the end, so destDir only ever holds a full install.
+  async installPinned(backend, destDir) {
+    const assets = assetsFor({
+      platform: process.platform,
+      arch: process.arch,
+      backend,
+      gpu: backend === 'cuda' ? await this.queryNvidiaGpu() : null,
     });
+    if (!assets) {
+      throw new Error(`llama.cpp ${RELEASE.version} has no build for ${process.platform} ${process.arch}`);
+    }
+
+    // Not under cacheRoot/<tag>/<backend>, so getCachedBackends never mistakes it for an install.
+    const staging = `${destDir}.staging`;
+    fs.rmSync(staging, { recursive: true, force: true });
+    fs.mkdirSync(staging, { recursive: true });
+    try {
+      for (const asset of assets) {
+        const archive = path.join(staging, asset.name);
+        await this.download(asset.url, archive, asset.name, asset.sha256);
+        this.setProgress({ label: `Extracting ${asset.name}`, loaded: 0, total: 0 });
+        await this.extractArchive(archive, staging);
+        fs.rmSync(archive, { force: true });
+      }
+      if (!(await this.findBinary(staging, SERVER_BIN))) {
+        throw new Error(`${SERVER_BIN} not found in the downloaded files`);
+      }
+      fs.rmSync(destDir, { recursive: true, force: true });
+      // Antivirus may briefly hold freshly extracted files open on Windows.
+      await renameWithRetry(staging, destDir);
+    } catch (err) {
+      fs.rmSync(staging, { recursive: true, force: true });
+      throw err;
+    }
+    return this.describeInstall(backend, destDir);
   }
 
-  extractZip(zipPath, destDir) {
-    // Use extract-zip for reliable cross-platform unzip
-    return extractZip(zipPath, { dir: destDir }).then(() => {
-      const entries = fs.readdirSync(destDir);
-      if (entries.length <= 0) {
-        throw new Error('Extraction produced no files');
-      }
-    });
+  async queryNvidiaGpu() {
+    try {
+      const { stdout } = await execFileAsync(
+        'nvidia-smi',
+        ['--query-gpu=driver_version,compute_cap', '--format=csv,noheader'],
+        { timeout: 5000 }
+      );
+      return stdout.split(/\r?\n/)[0];
+    } catch {
+      return null;
+    }
+  }
+
+  // Callers asking for a file that is already downloading share the same download.
+  download(url, dest, name, sha256) {
+    if (!this.downloads.has(dest)) {
+      const label = `Downloading ${name}`;
+      this.setProgress({ label, loaded: 0, total: 0 });
+      const task = downloadFile(url, dest, {
+        sha256,
+        onProgress: (loaded, total) => this.setProgress({ label, loaded, total }),
+      }).finally(() => this.downloads.delete(dest));
+      this.downloads.set(dest, task);
+    }
+    return this.downloads.get(dest);
+  }
+
+  extractArchive(archive, destDir) {
+    // Every supported OS ships tar. Windows' copy (bsdtar) also reads .zip; use its full path because
+    // Git for Windows can put GNU tar, which does not, first on PATH.
+    const tar =
+      process.platform === 'win32'
+        ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe')
+        : 'tar';
+    return execFileAsync(tar, ['-xf', archive, '-C', destDir], {});
   }
 
   async verifyBackend(binDir, backend, cliPath) {
@@ -606,7 +505,43 @@ class SidecarManager {
     child.stderr.on('data', (d) => this.appendLog(d));
 
     this.child = child;
-    return { ok: true, message: 'llama-server started' };
+    // Covers crashes at any time, including long after a successful start. stop() clears
+    // this.child first, so a deliberate stop is not reported as a crash.
+    const onGone = (reason) => {
+      if (this.child !== child) return;
+      this.child = null;
+      const lastLine = this.state.logs.filter((line) => /error|failed/i.test(line)).at(-1);
+      this.state = {
+        ...this.state,
+        running: false,
+        status: 'error',
+        baseURL: null,
+        port: null,
+        message: null,
+        error: lastLine ? `${reason}: ${lastLine}` : reason,
+      };
+    };
+    child.on('error', (err) => onGone(`llama-server could not run (${err.message})`));
+    // 'close' rather than 'exit': by then all log output has arrived.
+    child.on('close', (code) => onGone(`llama-server stopped unexpectedly (code ${code})`));
+    return this.waitUntilReady(child, port);
+  }
+
+  // /health answers 503 while the model loads and 200 once it can serve requests.
+  async waitUntilReady(child, port) {
+    const deadline = Date.now() + READY_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      if (this.child !== child) return { ok: false, error: this.state.error || 'llama-server was stopped' };
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(2000) });
+        if (res.ok && this.child === child) return { ok: true, message: 'llama-server ready' };
+      } catch {
+        // Not listening yet.
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    await this.stop();
+    return { ok: false, error: 'llama-server did not become ready in time' };
   }
 
   async findBinary(rootDir, binaryName) {
@@ -652,18 +587,20 @@ class SidecarManager {
       if (fs.existsSync(dest)) {
         return dest;
       }
-      this.setProgress({ label: `Downloading ${name}`, loaded: 0, total: 0 });
-      await this.downloadFile(url, dest, `Downloading ${name}`);
+      await this.download(url, dest, name);
       return dest;
     };
 
     const result = {};
-    result.modelPath = await downloadOne(modelUrl);
-    if (mmprojUrl) {
-      result.mmprojPath = await downloadOne(mmprojUrl);
+    try {
+      result.modelPath = await downloadOne(modelUrl);
+      if (mmprojUrl) {
+        result.mmprojPath = await downloadOne(mmprojUrl);
+      }
+    } finally {
+      this.setProgress(null);
     }
 
-    this.setProgress(null);
     this.state = {
       ...this.state,
       downloadedModel: result.modelPath,
@@ -684,5 +621,17 @@ const execFileAsync = (cmd, args, options) =>
       }
     });
   });
+
+const renameWithRetry = async (from, to, attempts = 5) => {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await fs.promises.rename(from, to);
+      return;
+    } catch (err) {
+      if (attempt >= attempts || !['EPERM', 'EBUSY', 'EACCES'].includes(err.code)) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 300 * attempt));
+    }
+  }
+};
 
 module.exports = { SidecarManager };
