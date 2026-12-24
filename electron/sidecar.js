@@ -48,7 +48,46 @@ class SidecarManager {
   }
 
   async getStatus() {
+    await this.restoreBackend();
     return this.state;
+  }
+
+  // After a restart, picks up the best backend already on disk. Looks once per app run.
+  restoreBackend() {
+    this.restoring ??= (async () => {
+      for (const backend of this.getBackendChain()) {
+        const found = await this.findInstalled(backend);
+        if (this.state.binDir) return; // the user installed one in the meantime
+        if (found) {
+          const { binDir, source, tag, message } = found;
+          this.state = { ...this.state, backend, binDir, source, tag, message };
+          this.backendRestored = true;
+          return;
+        }
+      }
+    })().catch((err) => console.error('Could not look for installed backends', err));
+    return this.restoring;
+  }
+
+  // The pinned build if it is installed, otherwise an older one. Never downloads.
+  async findInstalled(backend) {
+    for (const dir of [path.join(this.cacheRoot, RELEASE.tag, backend), ...this.getCachedBackends(backend)]) {
+      const found = await this.describeInstall(backend, dir);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  modelFile(url) {
+    return path.join(this.modelsRoot, path.basename(new URL(url).pathname));
+  }
+
+  // llama-server only loads local files, so a URL stands for its downloaded copy.
+  resolveModel(source) {
+    if (!source || !/^https?:\/\//i.test(source)) return source;
+    const file = this.modelFile(source);
+    if (!fs.existsSync(file)) throw new Error(`${path.basename(file)} is not downloaded yet. Click "Download model" first.`);
+    return file;
   }
 
   appendLog(chunk) {
@@ -180,26 +219,32 @@ class SidecarManager {
       options.forceBackend
     );
     let lastError = null;
+    let modelPath;
+    let mmprojPath;
+    try {
+      // The two files belong together, so never pair a chosen model with another model's mmproj.
+      modelPath = this.resolveModel(options.modelPath || this.state.downloadedModel);
+      mmprojPath = this.resolveModel(options.modelPath ? options.mmprojPath : this.state.downloadedMmproj);
+    } catch (err) {
+      // Kept in the state because the page polls it. A server that is already running carries on.
+      this.state = { ...this.state, message: null, error: err.message };
+      return this.state;
+    }
+    await this.restoreBackend();
     this.state = { ...this.state, status: 'starting', message: null, error: null };
 
     for (const backend of chain) {
       let ensured;
       if (options.useExisting) {
-        if (!this.state.binDir || this.state.backend !== backend) {
+        // Use what the user installed in this run; after a restart, any installed backend that works.
+        const chosen = this.state.binDir && this.state.backend === backend;
+        const installed = chosen || this.backendRestored ? await this.findInstalled(backend) : null;
+        if (!installed) {
           // Keep an earlier, more useful error (e.g. why CUDA failed verification).
           lastError = lastError || `Backend ${backend} not installed yet`;
           continue;
         }
-        ensured = {
-          ok: true,
-          backend,
-          binDir: this.state.binDir,
-          serverPath: await this.findBinary(this.state.binDir, SERVER_BIN),
-          cliPath: await this.findBinary(this.state.binDir, CLI_BIN),
-          source: this.state.source,
-          tag: this.state.tag,
-          message: 'Using installed backend',
-        };
+        ensured = installed;
       } else {
         ensured = await this.ensureBackend(backend);
       }
@@ -216,8 +261,6 @@ class SidecarManager {
 
       const port = options.port || (await this.findFreePort());
       const serverPath = ensured.serverPath || (await this.findBinary(ensured.binDir, SERVER_BIN));
-      const modelPath = options.modelPath || this.state.downloadedModel;
-      const mmprojPath = options.mmprojPath || this.state.downloadedMmproj;
       const started = await this.launchServer(serverPath, port, modelPath, mmprojPath);
       if (!started.ok) {
         lastError = started.error;
@@ -299,6 +342,7 @@ class SidecarManager {
     for (const backend of chain) {
       const ensured = await this.ensureBackend(backend);
       if (ensured.ok) {
+        this.backendRestored = false;
         this.state = {
           ...this.state,
           backend: backend,
@@ -477,13 +521,10 @@ class SidecarManager {
     if (!modelPath) {
       return { ok: false, error: 'Model path is required to start the captioner' };
     }
-    const modelIsRemote = /^https?:\/\//i.test(modelPath);
-    if (!modelIsRemote && !fs.existsSync(modelPath)) {
+    if (!fs.existsSync(modelPath)) {
       return { ok: false, error: `Model file not found: ${modelPath}` };
     }
-
-    const mmprojIsRemote = mmprojPath ? /^https?:\/\//i.test(mmprojPath) : false;
-    if (mmprojPath && !mmprojIsRemote && !fs.existsSync(mmprojPath)) {
+    if (mmprojPath && !fs.existsSync(mmprojPath)) {
       return { ok: false, error: `mmproj file not found: ${mmprojPath}` };
     }
 
@@ -581,13 +622,11 @@ class SidecarManager {
     fs.mkdirSync(this.modelsRoot, { recursive: true });
 
     const downloadOne = async (url) => {
-      const parsed = new URL(url);
-      const name = path.basename(parsed.pathname);
-      const dest = path.join(this.modelsRoot, name);
+      const dest = this.modelFile(url);
       if (fs.existsSync(dest)) {
         return dest;
       }
-      await this.download(url, dest, name);
+      await this.download(url, dest, path.basename(dest));
       return dest;
     };
 

@@ -43,7 +43,7 @@ This is a hobby project (I got too triggered opening images and caption pairs ma
 
 To use another server instead (Ollama, LM Studio, OpenRouter and so on), enter its URL under **Advanced settings**. Your custom prompt and the token limit are there too. The API key is stored unencrypted on your computer.
 
-After the downloads, everything works offline.
+After the downloads, everything works offline. The next time you open the app, just choose your model and click **Serve model**.
 
 | Platform | Local captioning |
 | --- | --- |

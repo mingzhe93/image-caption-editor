@@ -277,8 +277,8 @@ export default function CaptionerPage() {
   const startServer = guard(async () => {
     setWorkingLabel('Starting llama-server...');
     return window.electronAPI.captioner.start({
-      modelPath: status?.downloadedModel || modelPath || undefined,
-      mmprojPath: status?.downloadedMmproj || mmprojPath || undefined,
+      modelPath,
+      mmprojPath,
       useExisting: true,
     });
   });
@@ -448,7 +448,7 @@ export default function CaptionerPage() {
                 type="button"
                 onClick={startServer}
                 disabled={
-                  busy || !status?.binDir || !(status?.downloadedModel || modelPath)
+                  busy || !status?.binDir || !modelPath
                 }
                 className="px-4 py-2 rounded-lg bg-gray-700 hover:bg-gray-600 font-semibold border border-gray-600 disabled:opacity-60 w-full max-w-[220px] text-center whitespace-normal break-words"
               >
@@ -555,7 +555,7 @@ export default function CaptionerPage() {
               />
             </div>
             <div className="text-xs text-gray-500">
-              Defaults point to Hugging Face URLs; llama-server can download them directly.
+              Enter a download URL and click Download model, or the full path of a .gguf file you already have.
             </div>
           </div>
         </div>
@@ -566,8 +566,7 @@ export default function CaptionerPage() {
           <div className="bg-gray-800 rounded-lg p-4 border border-gray-700">
             <h2 className="text-xl font-semibold text-white mb-2">Model readiness & test</h2>
           <p className="text-sm text-gray-400 mb-3">
-            After starting the server, llama.cpp may download the model from Hugging Face. Once ready, send a quick test
-            prompt to verify the API responds.
+            Once the server is running, send a test request to see how the model captions.
           </p>
           <div className="space-y-3">
             <div>

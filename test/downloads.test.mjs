@@ -123,3 +123,49 @@ test('a server that dies on startup is reported as an error, not as running', as
   assert.match(result.error, /stopped unexpectedly/);
   assert.equal(sidecar.state.running, false);
 });
+
+const installFake = (dir, tag, backend) => {
+  const binDir = path.join(dir, 'llama', 'sidecar', tag, backend);
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.writeFileSync(path.join(binDir, process.platform === 'win32' ? 'llama-server.exe' : 'llama-server'), '');
+  return binDir;
+};
+
+test('after a restart, serves the installed backend and the selected model', async (t) => {
+  const dir = tempDir(t);
+  installFake(dir, 'b1', 'cpu');
+  const pinned = installFake(dir, RELEASE.tag, 'cpu');
+  const models = path.join(dir, 'llama', 'models');
+  fs.mkdirSync(models);
+  for (const name of ['a.gguf', 'a.mmproj.gguf', 'b.gguf']) fs.writeFileSync(path.join(models, name), '');
+
+  const sidecar = new SidecarManager({ getPath: () => dir });
+  sidecar.installPinned = async () => assert.fail('must not download');
+  const launched = [];
+  sidecar.launchServer = async (server, _port, ...files) => {
+    launched.push([path.dirname(server), ...files]);
+    return { ok: true };
+  };
+  assert.equal((await sidecar.getStatus()).binDir, pinned);
+
+  const hf = 'https://example.test/x/resolve/main';
+  sidecar.state.downloadedModel = path.join(models, 'a.gguf');
+  sidecar.state.downloadedMmproj = path.join(models, 'a.mmproj.gguf');
+  await sidecar.start({ useExisting: true, modelPath: `${hf}/b.gguf?download=true`, mmprojPath: '' });
+  assert.deepEqual(launched, [[pinned, path.join(models, 'b.gguf'), '']]);
+
+  const missing = await sidecar.start({ useExisting: true, modelPath: `${hf}/c.gguf` });
+  assert.match(missing.error, /c\.gguf is not downloaded yet/);
+  assert.equal(launched.length, 1);
+});
+
+test('without an installed backend, status says so and nothing is started', async (t) => {
+  const dir = tempDir(t);
+  const model = path.join(dir, 'm.gguf');
+  fs.writeFileSync(model, '');
+  const sidecar = new SidecarManager({ getPath: () => dir });
+  assert.equal((await sidecar.getStatus()).binDir, null);
+  const result = await sidecar.start({ useExisting: true, modelPath: model });
+  assert.equal(result.status, 'error');
+  assert.match(result.error, /not installed yet/);
+});
