@@ -6,6 +6,7 @@ import BatchPanel, { useBatch } from './BatchPanel';
 import { captionImage, findCaptionServer, imageUrl } from './captionClient';
 import BulkEditDialog from './BulkEditDialog';
 import HistoryDialog from './HistoryDialog';
+import StylePicker from './StylePicker';
 import { captionStatuses, hasJournal, session, setReviewed } from './editorStore';
 
 const toPosix = (p) => (p ? p.replace(/\\/g, '/') : '');
@@ -651,7 +652,7 @@ export default function Home() {
               }
             />
             
-            <div className="flex justify-between items-center bg-gray-800 p-3 rounded-xl border border-gray-700 shadow-sm mt-auto">
+            <div className="flex justify-between items-center gap-3 bg-gray-800 p-3 rounded-xl border border-gray-700 shadow-sm mt-auto">
               {/* Navigation Group */}
               <div className="flex items-center gap-3">
                 <button
@@ -678,7 +679,7 @@ export default function Home() {
                     className="w-12 bg-transparent text-center font-mono text-sm focus:outline-none text-white appearance-none"
                     placeholder={currentIndex + 1}
                   />
-                  <span className="text-gray-600 text-sm select-none">/ {files.length}</span>
+                  <span className="text-gray-600 text-sm select-none whitespace-nowrap">/ {files.length}</span>
                   <button 
                     onClick={handleJump}
                     className="ml-1 text-blue-500 hover:text-blue-400 text-xs font-bold uppercase tracking-wider px-1"
@@ -700,10 +701,11 @@ export default function Home() {
               </div>
 
               <div className="flex items-center gap-2">
+                <StylePicker />
                 <button
                   onClick={autoCaptionCurrentImage}
                   disabled={autoCaptioning || batchRunning || !llmStatus.available || !currentFile}
-                  className="flex items-center gap-2 px-4 py-2 bg-emerald-700 hover:bg-emerald-600 text-white rounded-lg font-semibold shadow-lg shadow-emerald-900/20 transition-all active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
+                  className="flex items-center gap-2 px-4 py-2 whitespace-nowrap bg-emerald-700 hover:bg-emerald-600 text-white rounded-lg font-semibold shadow-lg shadow-emerald-900/20 transition-all active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
                   title="Send this image to the captioning service"
                 >
                   {autoCaptioning ? (
@@ -716,11 +718,7 @@ export default function Home() {
                     </>
                   ) : (
                     <>
-                      <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-5 h-5">
-                        <path strokeLinecap="round" strokeLinejoin="round" d="M12 6v6h6" />
-                        <path strokeLinecap="round" strokeLinejoin="round" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-                      </svg>
-                      <span>Caption with LLM</span>
+                      <span>Caption</span>
                     </>
                   )}
                 </button>
@@ -728,7 +726,7 @@ export default function Home() {
                 {/* Save Button */}
                 <button
                   onClick={saveCurrent}
-                  className="flex items-center gap-2 px-6 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg font-semibold shadow-lg shadow-blue-900/20 transition-all active:scale-95"
+                  className="flex items-center gap-2 px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg font-semibold shadow-lg shadow-blue-900/20 transition-all active:scale-95"
                   title="Save (Ctrl+S)"
                 >
                   <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-5 h-5">

@@ -10,7 +10,7 @@ const IDLE = {
   current: null,
   averageMs: null,
   error: null, // why the job paused itself
-  run: null, // { id, folder }, for undoing the job later
+  run: null, // { id, folder, prompt }, fixed for the whole job
 };
 
 const isBlank = (text) => !text.trim();
@@ -18,7 +18,7 @@ const isBlank = (text) => !text.trim();
 // Captions a list of images one at a time. Items are { name, imagePath, textPath }.
 //
 // read(textPath) -> string
-// generate(item, signal) -> string
+// generate(item, signal, run) -> string
 // write(textPath, caption, expected, runId) -> 'written', or 'changed' if the file is no longer `expected`
 export class BatchCaptioner {
   constructor({ read, generate, write, now = () => Date.now() }) {
@@ -153,7 +153,7 @@ export class BatchCaptioner {
       return;
     }
     const startedAt = this.now();
-    const caption = await this.generate(item, signal);
+    const caption = await this.generate(item, signal, this.snapshot.run);
     signal.throwIfAborted();
     const outcome = await this.write(item.textPath, caption, before, this.snapshot.run?.id);
     this.durations.count += 1;

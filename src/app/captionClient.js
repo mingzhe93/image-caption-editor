@@ -1,6 +1,8 @@
-import { defaultSystemPrompt } from './captioner/defaultPrompt.js';
+import { currentPrompt, tidyCaption } from './captionStyles.js';
 
 const MAX_IMAGE_SIDE = 1024;
+// Plenty for 30 tags. Small models often repeat tags until the limit, so a high one wastes time.
+const TAG_TOKENS = 300;
 
 const loadConfig = () => {
   const defaults = { baseUrl: '', apiKey: '', modelName: '', maxTokens: 8192, cleanThinking: false };
@@ -50,7 +52,8 @@ const fetchModelId = async (baseURL, headers, signal) => {
 };
 
 // Turns a chat completion into a caption, or throws if it is not usable as one.
-export const parseCompletion = (raw, { ok, status, statusText, cleanThinking }) => {
+// `partialOk` accepts a cut-off list of tags, without its unfinished last tag.
+export const parseCompletion = (raw, { ok, status, statusText, cleanThinking, partialOk = false }) => {
   let json = null;
   try {
     json = JSON.parse(raw);
@@ -62,49 +65,68 @@ export const parseCompletion = (raw, { ok, status, statusText, cleanThinking }) 
     throw new Error(`Caption request failed (${status}): ${message}`);
   }
   const choice = json.choices?.[0];
-  // A truncated caption looks plausible, so it must not reach a dataset unnoticed.
-  if (choice?.finish_reason === 'length') {
-    throw new Error('Caption was cut off. Raise "Max tokens" in Advanced settings.');
-  }
   const content = choice?.message?.content || choice?.text || '';
-  const text = (cleanThinking ? content.replace(/<think>[\s\S]*?<\/think>/gi, '') : content).trim();
+  let text = (cleanThinking ? content.replace(/<think>[\s\S]*?<\/think>/gi, '') : content).trim();
+  if (choice?.finish_reason === 'length') {
+    const partial = /<think>/i.test(text) ? '' : text.replace(/(?:^|[,\n])[^,\n]*$/, '').trim();
+    // A truncated sentence looks plausible, so it must not reach a dataset unnoticed.
+    if (!partialOk || !partial) {
+      throw Object.assign(new Error('Caption was cut off. Raise "Max tokens" in Advanced settings.'), { cutOff: true });
+    }
+    text = partial;
+  }
   if (!text) throw new Error('The model returned an empty caption.');
   return text;
 };
 
-// Settings and server address are read on every call, so a batch follows a restarted server.
-export const captionImage = async (imagePath, signal) => {
+// Sends one prompt, with an optional image. Settings and server address are read on every call,
+// so a batch follows a restarted server.
+export const requestCaption = async (prompt, dataUrl, signal) => {
   const { baseURL } = await findCaptionServer();
   if (!baseURL) throw new Error('The captioning service is not running.');
   const config = loadConfig();
-  const dataUrl = await loadImageAsJpeg(imagePath, signal);
-
   const headers = { 'Content-Type': 'application/json', Accept: 'application/json' };
   if (config.apiKey) headers.Authorization = `Bearer ${config.apiKey}`;
+  const model = config.modelName || (await fetchModelId(baseURL, headers, signal));
+  const content = [{ type: 'text', text: prompt.user }];
+  if (dataUrl) content.push({ type: 'image_url', image_url: { url: dataUrl } });
 
-  const res = await fetch(`${baseURL}/chat/completions`, {
-    method: 'POST',
-    headers,
-    signal,
-    body: JSON.stringify({
-      model: config.modelName || (await fetchModelId(baseURL, headers, signal)),
-      messages: [
-        { role: 'system', content: config.systemPrompt || defaultSystemPrompt },
-        {
-          role: 'user',
-          content: [
-            { type: 'text', text: 'Describe this image in detail.' },
-            { type: 'image_url', image_url: { url: dataUrl } },
-          ],
-        },
-      ],
-      max_tokens: Number(config.maxTokens) || 8192,
-    }),
-  });
-  return parseCompletion(await res.text(), {
-    ok: res.ok,
-    status: res.status,
-    statusText: res.statusText,
-    cleanThinking: config.cleanThinking,
-  });
+  const send = async (maxTokens, partialOk) => {
+    const res = await fetch(`${baseURL}/chat/completions`, {
+      method: 'POST',
+      headers,
+      signal,
+      body: JSON.stringify({
+        model,
+        messages: [
+          { role: 'system', content: prompt.system },
+          { role: 'user', content },
+        ],
+        max_tokens: maxTokens,
+      }),
+    });
+    const { ok, status, statusText } = res;
+    const text = parseCompletion(await res.text(), {
+      ok,
+      status,
+      statusText,
+      cleanThinking: config.cleanThinking,
+      partialOk,
+    });
+    return tidyCaption(text, prompt.style);
+  };
+
+  const maxTokens = Number(config.maxTokens) || 8192;
+  if (prompt.style !== 'tags') return send(maxTokens, false);
+  try {
+    return await send(Math.min(TAG_TOKENS, maxTokens), true);
+  } catch (err) {
+    // A thinking model can use up the short limit before its first tag.
+    if (!err.cutOff || maxTokens <= TAG_TOKENS) throw err;
+    return send(maxTokens, true);
+  }
 };
+
+// A batch passes the prompt it started with, so that one run never mixes styles.
+export const captionImage = async (imagePath, signal, prompt = currentPrompt()) =>
+  requestCaption(prompt, await loadImageAsJpeg(imagePath, signal), signal);

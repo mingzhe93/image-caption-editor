@@ -50,7 +50,7 @@ export const session = new CaptionSession({ read: readCaptionFile, write: writeC
 
 export const batch = new BatchCaptioner({
   read: readCaptionFile,
-  generate: (item, signal) => captionImage(item.imagePath, signal),
+  generate: (item, signal, run) => captionImage(item.imagePath, signal, run.prompt),
   write: (path, text, expected, runId) => session.writeGenerated(path, text, expected, runId),
 });
 

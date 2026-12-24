@@ -1,5 +1,7 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
+import { captionStyles, currentPrompt } from './captionStyles';
 import { batch, hasJournal } from './editorStore';
+import StylePicker from './StylePicker';
 import UndoButton from './UndoButton';
 
 const formatDuration = (ms) => {
@@ -41,7 +43,7 @@ function BatchSetup({ items, folder, serverAvailable, onStart, onMessage }) {
       return;
     }
     onStart();
-    batch.start(items, { overwrite, run: { id: crypto.randomUUID(), folder } });
+    batch.start(items, { overwrite, run: { id: crypto.randomUUID(), folder, prompt: currentPrompt() } });
   };
 
   return (
@@ -55,6 +57,7 @@ function BatchSetup({ items, folder, serverAvailable, onStart, onMessage }) {
         <input type="radio" name="batch-mode" checked={overwrite} onChange={() => setOverwrite(true)} />
         All {items.length}, replacing existing captions
       </label>
+      <StylePicker />
       <div className="ml-auto flex items-center gap-2">
         {lastRun && (
           <UndoButton
@@ -102,6 +105,7 @@ function BatchProgress({ job, onMessage }) {
       <div className="flex-1 min-w-0">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
           <span className="font-semibold text-base">{title}</span>
+          {run?.prompt && <span className="text-gray-400">{captionStyles[run.prompt.style].label}</span>}
           {total > 0 && <span className="text-emerald-300">{written} captioned</span>}
           {skipped.length > 0 && <span className="text-gray-400">{skipped.length} skipped</span>}
           {failed.length > 0 && <span className="text-red-300">{failed.length} failed</span>}

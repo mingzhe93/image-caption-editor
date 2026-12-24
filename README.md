@@ -13,6 +13,7 @@ This is a hobby project (I got too triggered opening images and caption pairs ma
 
 **Captioning with a local model**
 - Caption the open image, or a whole folder with pause, resume, stop and retry.
+- Choose a caption style: detailed natural language, short, tags, or your own prompt. A folder run keeps the style it started with.
 - By default a folder run only fills in missing captions, so an interrupted run can simply be started again.
 - Runs llama.cpp on your own machine, or uses any OpenAI-compatible endpoint. Use the preset models or your own.
 
@@ -38,9 +39,9 @@ This is a hobby project (I got too triggered opening images and caption pairs ma
 1. Open **Auto Captioning Service** and click **Use GPU** or **Use CPU** to download llama.cpp. The CUDA version is about 650 MB.
 2. Choose a preset, or enter your own model and mmproj URLs, and click **Download model**.
 3. Click **Serve model** and wait until the status says it is running.
-4. Back in the editor, use **Caption with LLM** for one image or **Caption folder** for all of them.
+4. Back in the editor, choose a caption style, then use **Caption** for one image or **Caption folder** for all of them.
 
-To use another server instead (Ollama, LM Studio, OpenRouter and so on), enter its URL under **Advanced settings**. The system prompt and token limit are there too. The API key is stored unencrypted on your computer.
+To use another server instead (Ollama, LM Studio, OpenRouter and so on), enter its URL under **Advanced settings**. Your custom prompt and the token limit are there too. The API key is stored unencrypted on your computer.
 
 After the downloads, everything works offline.
 
@@ -95,6 +96,7 @@ The build compiles the UI to static files in `out/`, moving `src/app/api` away w
 | `src/app/captionSession.js` | The open caption, tied to the file it was loaded from |
 | `src/app/batchCaptioner.js` | Folder captioning job |
 | `src/app/captionClient.js` | Requests to the captioning server |
+| `src/app/captionStyles.js` | Prompts for each caption style |
 | `src/app/bulkEdit.js` | Find and replace, trigger words |
 | `src/app/editorStore.js` | State that must survive switching pages |
 | `src/app/captioner/` | Captioning service and advanced settings pages |
@@ -105,6 +107,5 @@ Built with Electron 39, Next.js 16, React 19 and Tailwind CSS 4. New features th
 ## Roadmap
 
 - Newer default models
-- Prompt presets: natural language, tags, short captions
 - Thumbnail strip and search
 - Limit file access to the chosen folder, and encrypt the API key

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BatchCaptioner } from '../src/app/batchCaptioner.js';
 import { CaptionSession } from '../src/app/captionSession.js';
-import { parseCompletion } from '../src/app/captionClient.js';
+import { parseCompletion, requestCaption } from '../src/app/captionClient.js';
 
 const item = (name) => ({ name, imagePath: `${name}.png`, textPath: name });
 const items = (...names) => names.map(item);
@@ -143,4 +143,44 @@ test('only complete, non-empty responses become captions', () => {
   assert.throws(() => parseCompletion(reply('<think>hmm</think>'), meta), /empty/);
   assert.throws(() => parseCompletion('<html>Bad gateway</html>', { ...meta, ok: false, status: 502, statusText: '' }), /502/);
   assert.throws(() => parseCompletion('{"error":{"message":"no vision"}}', { ...meta, ok: false, status: 500 }), /no vision/);
+});
+
+test('every image in a run, including retries, gets the prompt the run started with', async () => {
+  const seen = [];
+  const disk = {};
+  let failing = true;
+  const batch = new BatchCaptioner({
+    read: async (p) => disk[p] ?? '',
+    generate: async (it, _signal, run) => {
+      seen.push(run.prompt);
+      if (failing && it.name === 'b') throw new Error('no');
+      return 'x';
+    },
+    write: async (p, text) => { disk[p] = text; return 'written'; },
+  });
+  await batch.start(items('a', 'b'), { run: { id: '1', folder: 'f', prompt: 'P' } });
+  failing = false;
+  await batch.retryFailed();
+  assert.deepEqual(seen, ['P', 'P', 'P']);
+});
+
+test('a cut-off tag list is kept without its last tag; a cut-off sentence is rejected', async (t) => {
+  const reply = (content, finish_reason = 'length') => JSON.stringify({ choices: [{ finish_reason, message: { content } }] });
+  const parse = (raw, partialOk) => parseCompletion(raw, { ok: true, status: 200, cleanThinking: true, partialOk });
+  assert.equal(parse(reply('cat, red hat, outd'), true), 'cat, red hat');
+  assert.throws(() => parse(reply('cat, red hat, outd'), false), /cut off/);
+  assert.throws(() => parse(reply('<think>a cat, maybe'), true), /cut off/);
+
+  const limits = [];
+  const replies = [reply('<think>hmm, a'), reply('<think>hmm</think>cat, hat', 'stop')];
+  const originals = { window: globalThis.window, fetch: globalThis.fetch };
+  t.after(() => Object.assign(globalThis, originals));
+  const config = JSON.stringify({ baseUrl: 'http://x/v1', modelName: 'm', cleanThinking: true });
+  globalThis.window = { localStorage: { getItem: () => config } };
+  globalThis.fetch = async (_url, { body }) => {
+    limits.push(JSON.parse(body).max_tokens);
+    return new Response(replies.shift());
+  };
+  assert.equal(await requestCaption({ style: 'tags', system: 's', user: 'u' }), 'cat, hat');
+  assert.deepEqual(limits, [300, 8192]);
 });

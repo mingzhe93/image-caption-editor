@@ -2,6 +2,7 @@
 
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
+import { isCustomPrompt, styleStore } from '../../captionStyles';
 import { defaultSystemPrompt } from '../defaultPrompt';
 
 export default function AdvancedSettings() {
@@ -9,6 +10,7 @@ export default function AdvancedSettings() {
   const [apiKey, setApiKey] = useState('');
   const [modelName, setModelName] = useState('');
   const [systemPrompt, setSystemPrompt] = useState(defaultSystemPrompt);
+  const [savedPrompt, setSavedPrompt] = useState(defaultSystemPrompt);
   const [maxTokens, setMaxTokens] = useState(8192);
   const [cleanThinking, setCleanThinking] = useState(false);
   const [message, setMessage] = useState('');
@@ -23,6 +25,7 @@ export default function AdvancedSettings() {
         setApiKey(parsed.apiKey || '');
         setModelName(parsed.modelName || '');
         setSystemPrompt(parsed.systemPrompt || defaultSystemPrompt);
+        setSavedPrompt(parsed.systemPrompt || defaultSystemPrompt);
         setMaxTokens(parsed.maxTokens || 8192);
         setCleanThinking(!!parsed.cleanThinking);
       }
@@ -42,7 +45,10 @@ export default function AdvancedSettings() {
       cleanThinking,
     };
     window.localStorage.setItem('captionerAdvanced', JSON.stringify(payload));
-    setMessage('Saved. The captioner page will use these settings for testing.');
+    const promptChanged = systemPrompt !== savedPrompt && isCustomPrompt(systemPrompt);
+    if (promptChanged) styleStore.set('custom');
+    setSavedPrompt(systemPrompt);
+    setMessage(promptChanged ? 'Saved. Caption style is now "Custom".' : 'Saved.');
     setTimeout(() => setMessage(''), 2000);
   };
 
@@ -51,6 +57,8 @@ export default function AdvancedSettings() {
     setApiKey('');
     setModelName('');
     setSystemPrompt(defaultSystemPrompt);
+    setSavedPrompt(defaultSystemPrompt);
+    styleStore.set('natural');
     setMaxTokens(8192);
     setCleanThinking(false);
     setMessage('Reset to defaults.');
@@ -182,7 +190,7 @@ export default function AdvancedSettings() {
         </div>
 
         <div className="bg-gray-800 rounded-lg p-4 border border-gray-700 space-y-3">
-          <div className="text-sm text-gray-300">System prompt</div>
+          <div className="text-sm text-gray-300">Custom prompt</div>
           <textarea
             value={systemPrompt}
             onChange={(e) => setSystemPrompt(e.target.value)}
@@ -190,8 +198,8 @@ export default function AdvancedSettings() {
             className="w-full mt-1 bg-gray-900 border border-gray-700 rounded px-3 py-2 text-sm focus:outline-none focus:border-blue-500"
           />
           <div className="text-xs text-gray-500">
-            This system prompt is used for the test request on the captioner page. Leave blank to use the default
-            describing-images prompt.
+            Sent as the system prompt when the caption style is &quot;Custom&quot;. Saving a changed prompt selects
+            that style. Leave blank to use the default.
           </div>
         </div>
       </section>
