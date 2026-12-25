@@ -10,16 +10,11 @@ export async function GET(request) {
   }
 
   try {
-    // If file doesn't exist, return empty string
-    try {
-        await fs.promises.access(filePath);
-    } catch {
-        return NextResponse.json({ content: '' });
-    }
-
     const content = await fs.promises.readFile(filePath, 'utf-8');
     return NextResponse.json({ content });
   } catch (error) {
+    // Only a missing file means "no caption yet"; other failures must not look like an empty one.
+    if (error.code === 'ENOENT') return NextResponse.json({ content: '' });
     console.error('Error reading file:', error);
     return NextResponse.json({ error: 'Failed to read file' }, { status: 500 });
   }

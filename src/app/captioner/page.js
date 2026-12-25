@@ -2,6 +2,9 @@
 
 import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { requestCaption } from '../captionClient';
+import { currentPrompt, promptFor } from '../captionStyles';
+import StylePicker, { useCaptionStyle } from '../StylePicker';
 import { defaultSystemPrompt } from './defaultPrompt';
 
 const modelPresets = [
@@ -43,12 +46,6 @@ const heuristicNotes = [
   'Other platforms: CPU.',
 ];
 
-const stripThinking = (text, shouldStrip) => {
-  if (!shouldStrip || !text) return text || '';
-  const cleaned = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-  return cleaned || text;
-};
-
 const formatStatus = (status) => {
   if (!status) return 'Idle';
   if (status.running) return `Running (${status.backend})`;
@@ -63,7 +60,8 @@ export default function CaptionerPage() {
   const [mmprojPath, setMmprojPath] = useState(modelPresets[0].mmprojPath);
   const [busy, setBusy] = useState(false);
   const [workingLabel, setWorkingLabel] = useState('');
-  const [testPrompt, setTestPrompt] = useState('Describe the image.');
+  const [testPrompt, setTestPrompt] = useState(null); // null: use the selected style's prompt
+  const captionStyle = useCaptionStyle();
   const [testResult, setTestResult] = useState('');
   const [testing, setTesting] = useState(false);
   const [testImage, setTestImage] = useState(null);
@@ -279,8 +277,8 @@ export default function CaptionerPage() {
   const startServer = guard(async () => {
     setWorkingLabel('Starting llama-server...');
     return window.electronAPI.captioner.start({
-      modelPath: status?.downloadedModel || modelPath || undefined,
-      mmprojPath: status?.downloadedMmproj || mmprojPath || undefined,
+      modelPath,
+      mmprojPath,
       useExisting: true,
     });
   });
@@ -288,7 +286,7 @@ export default function CaptionerPage() {
   const stop = guard(() => window.electronAPI.captioner.stop());
 
   const runTest = async () => {
-    if (!status?.baseURL) {
+    if (!status?.baseURL && !(advancedConfig.baseUrl || '').trim()) {
       setTestResult('Start the server first.');
       return;
     }
@@ -299,53 +297,9 @@ export default function CaptionerPage() {
     setTesting(true);
     setTestResult('Testing server...');
     try {
-      const baseUrl = (advancedConfig.baseUrl || '').trim() || status?.baseURL;
-      if (!baseUrl) {
-        setTestResult('No base URL available.');
-        return;
-      }
-      const headers = { 'Content-Type': 'application/json' };
-      if (advancedConfig.apiKey) {
-        headers.Authorization = `Bearer ${advancedConfig.apiKey}`;
-      }
-
-      const modelsRes = await fetch(`${baseUrl}/models`, { headers });
-      const modelsJson = await modelsRes.json();
-      const modelId =
-        advancedConfig.modelName ||
-        modelsJson?.data?.[0]?.id ||
-        modelsJson?.[0]?.id ||
-        modelsJson?.model ||
-        'default';
-
-      const userContent = [{ type: 'text', text: testPrompt }];
-      if (testImage?.b64 && testImage?.mime) {
-        userContent.push({ type: 'image_url', image_url: { url: `data:${testImage.mime};base64,${testImage.b64}` } });
-      }
-
-      const completionRes = await fetch(`${baseUrl}/chat/completions`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          model: modelId,
-          messages: [
-            { role: 'system', content: advancedConfig.systemPrompt || 'You are an image captioning assistant.' },
-            { role: 'user', content: userContent },
-          ],
-          max_tokens: Number(advancedConfig.maxTokens) || 8192,
-        }),
-      });
-
-      const completionJson = await completionRes.json();
-      if (completionJson?.error) {
-        setTestResult(`Error: ${completionJson.error.message || completionJson.error}`);
-      } else {
-        const content =
-          completionJson?.choices?.[0]?.message?.content ||
-          completionJson?.choices?.[0]?.text ||
-          JSON.stringify(completionJson);
-        setTestResult(stripThinking(content, !!advancedConfig.cleanThinking));
-      }
+      const prompt = currentPrompt();
+      const dataUrl = testImage?.b64 && testImage?.mime ? `data:${testImage.mime};base64,${testImage.b64}` : null;
+      setTestResult(await requestCaption({ ...prompt, user: testPrompt ?? prompt.user }, dataUrl));
     } catch (err) {
       setTestResult(err?.message || 'Test failed');
     } finally {
@@ -457,7 +411,7 @@ export default function CaptionerPage() {
                       <div>macOS: Metal on arm64, else CPU.</div>
                       <div>Other platforms: CPU.</div>
                       <div className="text-gray-400 text-[11px]">
-                        Windows CUDA needs both llama-*-bin-win-cuda-*.zip and cudart-llama-*-bin-win-cuda-*.zip.
+                        Uses a pinned, checksum-verified llama.cpp build. The CUDA version is chosen from your driver and GPU.
                       </div>
                     </div>
                   </div>
@@ -494,7 +448,7 @@ export default function CaptionerPage() {
                 type="button"
                 onClick={startServer}
                 disabled={
-                  busy || !status?.binDir || !(status?.downloadedModel || modelPath)
+                  busy || !status?.binDir || !modelPath
                 }
                 className="px-4 py-2 rounded-lg bg-gray-700 hover:bg-gray-600 font-semibold border border-gray-600 disabled:opacity-60 w-full max-w-[220px] text-center whitespace-normal break-words"
               >
@@ -601,7 +555,7 @@ export default function CaptionerPage() {
               />
             </div>
             <div className="text-xs text-gray-500">
-              Defaults point to Hugging Face URLs; llama-server can download them directly.
+              Enter a download URL and click Download model, or the full path of a .gguf file you already have.
             </div>
           </div>
         </div>
@@ -612,14 +566,16 @@ export default function CaptionerPage() {
           <div className="bg-gray-800 rounded-lg p-4 border border-gray-700">
             <h2 className="text-xl font-semibold text-white mb-2">Model readiness & test</h2>
           <p className="text-sm text-gray-400 mb-3">
-            After starting the server, llama.cpp may download the model from Hugging Face. Once ready, send a quick test
-            prompt to verify the API responds.
+            Once the server is running, send a test request to see how the model captions.
           </p>
           <div className="space-y-3">
             <div>
-              <div className="text-sm text-gray-300">Test prompt</div>
+              <div className="flex items-center justify-between text-sm text-gray-300">
+                Test prompt
+                <StylePicker onChange={() => setTestPrompt(null)} />
+              </div>
               <textarea
-                value={testPrompt}
+                value={testPrompt ?? promptFor(captionStyle, advancedConfig.systemPrompt).user}
                 onChange={(e) => setTestPrompt(e.target.value)}
                 className="w-full mt-1 bg-gray-900 border border-gray-700 rounded px-3 py-2 text-sm focus:outline-none focus:border-blue-500 resize-none"
                 rows={3}
@@ -652,7 +608,7 @@ export default function CaptionerPage() {
               <button
                 type="button"
                 onClick={runTest}
-                disabled={testing || !status?.running}
+                disabled={testing || !(status?.running || (advancedConfig.baseUrl || '').trim())}
                 className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 font-semibold shadow-lg shadow-blue-900/30 disabled:opacity-60"
               >
                 {testing ? 'Testing...' : 'Send test request'}

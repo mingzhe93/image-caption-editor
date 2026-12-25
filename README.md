@@ -1,135 +1,111 @@
 # Image Caption Editor
 
-A desktop application to view and edit image captions. This is a hobby project built for fun (I got too triggered opening images and caption pairs manually) with help from AI tools.
+A desktop app for viewing, writing and generating captions for folders of images, such as training datasets. Each image is paired with a text file of the same name: `photo_001.jpg` and `photo_001.txt`.
+
+This is a hobby project (I got too triggered opening images and caption pairs manually), built with help from AI tools.
 
 ## Features
--   **Local File Access**: Reads images and text files directly from your local file system.
--   **Folder Picker**: Built-in directory browser to easily select your image folder.
--   **Auto-Save**: Automatically saves your changes when you navigate to the next or previous image.
--   **Quick Jump**: Enter a pair number and jump directly to it without clicking Next hundreds of times.
--   **Cross-Platform Shortcuts**:
-    -   **Save**: `Ctrl+S` or `Cmd+S`
-    -   **Next**: `Ctrl+Right` or `Cmd+Right`
-    -   **Previous**: `Ctrl+Left` or `Cmd+Left`
--   **Standalone Desktop App**: Runs as a native desktop application without requiring terminal commands.
--   **Optional Local Captioner (desktop only)**: Download-and-run a local llama.cpp sidecar, choose CPU/GPU backend, download models, send a test caption request (with image upload support), and caption the currently open image directly from the editor.
--   **Session Restore**: Remembers your last folder and image index so you can resume where you left off.
--   **Offline-Friendly (after setup)**: First run needs internet to download the llama.cpp backend and model assets; they are cached so later use works offline.
 
-## Tech Stack
+**Editing**
+- Captions save automatically when you move to another image, and only if they changed.
+- Jump to any image by number, and pick up where you left off next time.
+- Every caption is backed up before it is replaced. **History** brings back an earlier version.
 
-This project is built using modern web technologies wrapped in Electron:
+**Captioning with a local model**
+- Caption the open image, or a whole folder with pause, resume, stop and retry.
+- Choose a caption style: detailed natural language, short, tags, or your own prompt. A folder run keeps the style it started with.
+- By default a folder run only fills in missing captions, so an interrupted run can simply be started again.
+- Runs llama.cpp on your own machine, or uses any OpenAI-compatible endpoint. Use the preset models or your own.
 
--   **Framework**: [Next.js 15](https://nextjs.org/) (React) - For the UI and component architecture.
--   **Desktop Wrapper**: [Electron](https://www.electronjs.org/) - To package the web app as a native desktop executable.
--   **Styling**: [Tailwind CSS v4](https://tailwindcss.com/) - For rapid, modern styling.
--   **Build Tool**: [electron-builder](https://www.electron.build/) - For creating cross-platform installers (DMG, EXE).
--   **State Management**: React Hooks (`useState`, `useEffect`, `useCallback`).
--   **File System**: Node.js `fs` module (via Electron IPC) for direct local file access.
+**Working on a dataset**
+- **Edit captions**: find and replace, or add a trigger word, across the folder, with a preview.
+- **Undo** a whole folder run or edit. Captions you changed afterwards are kept.
+- **Review status**: model captions start as drafts until you mark them reviewed.
+- **Show** menu: step through only the images with no caption, drafts, captions to review, or reviewed ones.
 
-## For Non-Technical Users - Quick Start
+## Using the app
 
-**Download the pre-built application (once distributed):**
-1.  Download the `.dmg` file (Mac), `.exe` file (Windows).
-2.  Install/Run the application.
-3.  Use the "Browse" button to select your image folder.
-4.  Edit captions and they'll auto-save when you navigate.
+1. Click **Browse** and choose a folder, then **Select This Folder**. Supported images: `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`.
+2. Write or edit the caption. It is saved to the matching `.txt` file when you move on.
 
-## For Developers
+| Shortcut (`Cmd` on macOS) | Action |
+| --- | --- |
+| `Ctrl+S` | Save |
+| `Ctrl+Right` / `Ctrl+Left` | Next / previous image |
+| `Ctrl+Enter` | Mark as reviewed and go to the next caption that is not |
 
-### Development Mode
-To run the app in development mode (with hot reload):
+### Generating captions
+
+1. Open **Auto Captioning Service** and click **Use GPU** or **Use CPU** to download llama.cpp. The CUDA version is about 650 MB.
+2. Choose a preset, or enter your own model and mmproj URLs, and click **Download model**.
+3. Click **Serve model** and wait until the status says it is running.
+4. Back in the editor, choose a caption style, then use **Caption** for one image or **Caption folder** for all of them.
+
+To use another server instead (Ollama, LM Studio, OpenRouter and so on), enter its URL under **Advanced settings**. Your custom prompt and the token limit are there too. The API key is stored unencrypted on your computer.
+
+After the downloads, everything works offline. The next time you open the app, just choose your model and click **Serve model**.
+
+| Platform | Local captioning |
+| --- | --- |
+| Windows x64 | CUDA, Vulkan or CPU |
+| macOS, Apple silicon | Metal or CPU (not yet tested with the current llama.cpp build) |
+| Linux | CPU (not yet tested with the current llama.cpp build) |
+| macOS, Intel | Not available; use an external endpoint |
+
+### Where your data is kept
+
+Captions stay next to your images. Everything else is in the app's data folder, `%APPDATA%\Image Caption Editor` on Windows:
+
+- `caption-history/`: backups and review status, one file per image folder. They are tied to the folder's path, so moving or renaming the folder leaves them behind. Old versions are not cleaned up automatically.
+- `llama/`: downloaded llama.cpp builds and models. **Delete downloads** on the captioning page removes them.
+
+## Development
 
 ```bash
-# First time setup
 npm install
-
-# Run development server
-npm run electron:dev
+npm run electron:dev   # app with hot reload
+npm test
+npm run lint
 ```
 
-This will start both the Next.js development server and launch the Electron window.
+`npm run dev` serves the editor in a browser at http://localhost:3000. That web mode has no local captioning, history, review status or folder-wide edits, and does **not** back up captions.
 
-### Building Standalone Executable
-
-#### Build for Windows (from Windows)
-```bash
-npm run dist:win
-```
-This uses Next.js `output: export` (configured in `next.config.js`) during `next build`, then packages the app from the generated `out/` folder - no separate `next export` step is needed.
-
-#### Build for Both Mac and Windows (from Mac)
-```bash
-# Prerequisites (one-time setup for Windows builds on Mac)
-brew install --cask wine-stable
-
-# Build for both platforms
-npm run dist -- --mac --win
-```
-
-#### Build for Current OS Only
-```bash
-npm run dist
-```
-
-> Note: macOS artifacts (`.dmg`, `.zip`) must be built on macOS. Windows cannot produce Mac binaries.
-
-### Distribution Files
-
-After building, you'll find these files in the `dist/` folder:
-
-#### For Mac Users
--   **`Image Caption Editor-2.0.0-arm64.dmg`** - Mac installer (recommended)
-    -   Double-click to install
-    -   Installs to Applications folder
--   **`Image Caption Editor-2.0.0-arm64-mac.zip`** - Portable Mac app
-    -   Extract and run directly
-    -   No installation needed
-
-#### For Windows Users
--   **`Image Caption Editor Setup 2.0.0.exe`** - Windows installer (recommended)
-    -   Double-click to install
-    -   Creates Start Menu shortcuts
--   **`Image Caption Editor 2.0.0.exe`** - Portable executable
-    -   Run directly without installation
-    -   Useful for USB drives or restricted environments
-
-**Note:** `.blockmap` files in the `dist/` folder are for auto-updates and can be safely ignored/deleted for manual distribution.
-
-### Web Mode (Optional)
-
-You can still run this as a web app if needed:
+### Building installers
 
 ```bash
-npm run dev
+npm run dist:win              # Windows
+npm run dist                  # current system
+npm run dist -- --mac --win   # both, from a Mac with Wine installed
 ```
 
-Then open [http://localhost:3000](http://localhost:3000) in your browser.
+The results go to `dist/`: an installer and a portable `.exe` for Windows, a `.dmg` and `.zip` for macOS. Mac builds must be made on a Mac.
 
-**Note**: In web mode, you'll need to keep the terminal running, and API routes will be used instead of Electron IPC. The local captioner/sidecar is desktop-only and not available in web mode.
+If a Windows build stops with `Cannot create symbolic link`, turn on Developer Mode in Windows settings, or build from a terminal opened as administrator.
 
-## Usage
-1.  Launch the application
-2.  Click **Browse** to select the folder containing your images and text files
-3.  Make sure each image has a matching text file with the same base name (e.g., `photo_001.jpg` + `photo_001.txt`). Supported image extensions: `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`.
-4.  View images and edit their captions
-5.  Changes are saved automatically on navigation or manually via the Save button
+The build compiles the UI to static files in `out/`, moving `src/app/api` away while it does so because static exports cannot contain API routes. If a build is killed halfway, move `api_temp_backup` back to `src/app/api`.
 
-### Auto-captioner (preview, desktop only)
--   Open the "Auto Captioning Sidecar" page in the desktop app.
--   Choose a backend (CPU or GPU; downloads are cached and reused even after shutdown).
--   Download a model preset or provide your own model/mmproj URLs.
--   Start the server and run a test caption (supports attaching an image; optional external base URL/API key/system prompt in Advanced settings).
--   Logs and progress are shown to help debug backend/model downloads and server startup.
+### How it fits together
 
-Future plan: integrate the sidecar to iteratively caption images in the selected folder.
+| Path | Purpose |
+| --- | --- |
+| `electron/main.js`, `preload.js` | Window, file access and IPC |
+| `electron/caption-journal.js` | The only code that writes captions: backups, history, undo, review status |
+| `electron/sidecar.js`, `download.js` | Installs and runs llama.cpp |
+| `electron/llama-release.js` | The pinned llama.cpp build and its checksums, with upgrade steps |
+| `src/app/page.js` | Editor |
+| `src/app/captionSession.js` | The open caption, tied to the file it was loaded from |
+| `src/app/batchCaptioner.js` | Folder captioning job |
+| `src/app/captionClient.js` | Requests to the captioning server |
+| `src/app/captionStyles.js` | Prompts for each caption style |
+| `src/app/bulkEdit.js` | Find and replace, trigger words |
+| `src/app/editorStore.js` | State that must survive switching pages |
+| `src/app/captioner/` | Captioning service and advanced settings pages |
+| `src/app/api/` | File access for web mode only |
+
+Built with Electron 39, Next.js 16, React 19 and Tailwind CSS 4. New features that change captions should go through `caption-journal.js`, so that they are backed up and can be undone.
 
 ## Roadmap
-- Whole-folder captioning job (bulk run through the local captioner sidecar).
 
-## Project Structure
--   `electron/` - Electron main process and IPC handlers
--   `src/app/` - Next.js React frontend
--   `src/app/api/` - API routes (used in web mode only)
--   `out/` - Static export of Next.js app (generated during build)
--   `dist/` - Distributable applications (generated by electron-builder)
+- Newer default models
+- Thumbnail strip and search
+- Limit file access to the chosen folder, and encrypt the API key
