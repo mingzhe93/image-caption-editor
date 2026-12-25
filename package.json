@@ -3,7 +3,7 @@
   "version": "2.1.0",
   "private": true,
   "main": "electron/main.js",
-  "author": "Your Name",
+  "author": "Ming Zhe",
   "description": "Image Caption Editor - Desktop App",
   "scripts": {
     "dev": "next dev",
